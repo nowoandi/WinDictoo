@@ -14,8 +14,9 @@ Two kinds of "newer", and they reach the user differently.
   release; ModelSpec.successor names it, and this module turns that into an
   offer to switch.
 
-Andrey, 28.11.2026: «уже вышла новая модель, но у нас нет вообще возможности
-её обновить, у нас нет автоматической проверки обновлений самих моделей».
+The request that started this, 28.11.2026: «уже вышла новая модель, но у нас
+нет вообще возможности её обновить, у нас нет автоматической проверки
+обновлений самих моделей».
 
 Everything here is best-effort, like the app's own update check: no network,
 a rate limit or an unexpected answer means "nothing to offer", never an error.
