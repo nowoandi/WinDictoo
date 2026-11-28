@@ -9,8 +9,8 @@ This page: 🇬🇧 **English** | 🇷🇺 [Русский](README.ru.md)
 
 **Interface languages:** Русский · English · Deutsch · Français · Español ·
 中文 · Türkçe · Հայերեն.
-**Speech recognition:** Russian (GigaAM v3), 25 European languages
-(Parakeet v3), or 99 languages with Whisper — see
+**Speech recognition:** Russian and English (GigaAM v4), 25 European
+languages (Parakeet v3), or 99 languages with Whisper — see
 [Recognition models](#recognition-models).
 
 **Local voice dictation for Windows.** Hold a hotkey, speak, release —
@@ -66,12 +66,13 @@ The only later download is the recognition model on first run — from
   Windows system menu and isn't used):
   - *hold*: records while the keys are held; transcribes on release;
   - *toggle*: press once to start, press again to stop.
-- **Local recognition**, CPU-only with int8 quantization, on either of two
-  engines: [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-  (CTranslate2) for the Whisper sizes, or
+- **Local recognition**, CPU-only with int8 quantization:
+  [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+  (CTranslate2) for the Whisper sizes,
   [onnx-asr](https://github.com/istupakov/onnx-asr) for **GigaAM v3**
-  (Russian, and much better at it than Whisper `small`) and **Parakeet v3**
-  (25 European languages). See "Recognition models" below. The language list
+  and **Parakeet v3** (25 European languages), and onnxruntime directly for
+  **GigaAM v4** (Russian and English, and much better at Russian than Whisper
+  `small`). See "Recognition models" below. The language list
   includes auto-detect,
   Russian, English, German, French, Spanish, Chinese, Turkish, and Armenian;
   the list is easy to extend to any language Whisper understands. On first
@@ -217,11 +218,12 @@ Changes apply immediately. Everything is stored in
 
 ## Recognition models
 
-Two engines are available, and the picker in **Settings → Recognition**
+Three engines are available, and the picker in **Settings → Recognition**
 mixes them into one list.
 
 | Model | Size | Languages | Speed |
 |---|---|---|---|
+| **GigaAM v4** | ~243 MB | Russian, English | ~35× real time |
 | **GigaAM v3** | ~216 MB | Russian only | ~20× real time |
 | **Parakeet v3** | ~639 MB | 25 European (incl. ru, en, de, fr, es) | ~15× real time |
 | Whisper `tiny` | ~75 MB | 99 | fastest of the Whispers, rough |
@@ -231,8 +233,19 @@ mixes them into one list.
 | Whisper `large-v3` | ~3 GB | 99 | most accurate, heavy on CPU |
 
 Speeds measured on a warm cache, CPU only, 4 threads, against the same
-3.2-second Russian phrase; all three of GigaAM, Parakeet and Whisper `small`
-transcribed it correctly.
+3.2-second Russian phrase; all three of GigaAM v3, Parakeet and Whisper
+`small` transcribed it correctly. GigaAM v4 was measured on a 52-second
+passage.
+
+**GigaAM v4** (November 2026) is the newest model from the GigaAM authors;
+by their measurements it is 35% more accurate than v3 on Russian, and it
+also understands English. Checked here against v3 on the same synthesized
+clips, it was never worse, and on English it was correct where v3 produced
+"Latest Bild Report Befor the Meading". onnx-asr cannot load it yet, so it
+runs on onnxruntime directly, from a third party's
+[ONNX export](https://huggingface.co/ai-babai/gigaam-v4-onnx). Because that
+export is not the authors' own, WinDictoo stays on the exact revision that
+was checked; a newer one reaches you only with a WinDictoo release.
 
 **GigaAM v3** and **Parakeet v3** run on onnxruntime (via
 [onnx-asr](https://github.com/istupakov/onnx-asr)) rather than Whisper, and
@@ -242,9 +255,26 @@ itself, so the language picker greys out with a note when one of them is
 selected. If you dictate in Russian, GigaAM is the best choice here — it is
 less than half the size of Whisper `small` and several times faster.
 
-Whisper remains the only option for the languages the other two don't cover
+Whisper remains the only option for the languages the others don't cover
 (Chinese, Turkish, Armenian, and 70-odd more), and the only one where you can
 force a specific language.
+
+### Model updates
+
+A few seconds after start, and whenever you press **Settings → Privacy →
+"Check for updates"**, WinDictoo looks at the model you are using:
+
+- **A newer model replaces it** (GigaAM v3 → v4) — a banner above the main
+  window says so, with what is better and how much it downloads; one click
+  switches. The old model stays on disk.
+- **Its authors published new files under the same name** — the banner offers
+  the update and its size. Commits that only touch a README, or a variant you
+  do not use, are not offered. The old files are removed once the new ones
+  are complete; until then dictation keeps working.
+
+Nothing is downloaded without that click, and "Later" keeps the banner away
+until there is something newer still. A model already on disk loads without
+contacting the network at all.
 
 ## The microphone
 
@@ -298,6 +328,8 @@ commercially.
 The recognition models are downloaded at run time and carry their own terms:
 
 - OpenAI **Whisper** — MIT.
+- Sber **GigaAM v4** — MIT
+  ([ONNX build](https://huggingface.co/ai-babai/gigaam-v4-onnx), MIT).
 - Sber **GigaAM v3** — MIT
   ([ONNX build](https://huggingface.co/istupakov/gigaam-v3-onnx)).
 - NVIDIA **Parakeet TDT 0.6B v3** — CC-BY-4.0

@@ -24,13 +24,18 @@ def _models(lang: str) -> list[tuple[str, str]]:
     Russian-only model to a French speaker would just be a trap.
     """
     shortlist = [
-        (i18n.t("ob.model_gigaam"), "gigaam-v3-ru"),
+        (i18n.t("ob.model_gigaam"), "gigaam-v4"),
         (i18n.t("ob.model_parakeet"), "parakeet-v3"),
         (i18n.t("ob.model_small"), "small"),
         (i18n.t("ob.model_base"), "base"),
         (i18n.t("ob.model_medium"), "medium"),
     ]
     usable = {m.id for m in engine.models_for(lang)}
+    if lang not in ("ru", "auto"):
+        # GigaAM v4 also handles English, but it is listed — and preselected,
+        # as the first entry — for being the best at Russian. An English
+        # speaker keeps Parakeet as the recommendation, as with GigaAM v3.
+        usable.discard("gigaam-v4")
     return [(label, mid) for label, mid in shortlist if mid in usable]
 
 

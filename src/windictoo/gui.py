@@ -14,7 +14,8 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-from . import autostart, engine, i18n, insert as _insert, oldversions, refine, theme, update
+from . import (autostart, engine, i18n, insert as _insert, model_updates, oldversions,
+               refine, theme, update)
 from .app import Dictation, State
 from .config import CONFIG_DIR, LOG_PATH, Config
 from .hotkey import describe
@@ -37,8 +38,9 @@ def model_label(spec: engine.ModelSpec) -> str:
     parts = [spec.title, size]
     if spec.langs is None:
         parts.append(i18n.t("rec.langs_all"))
-    elif len(spec.langs) == 1:
-        parts.append(spec.langs[0].upper())
+    elif len(spec.langs) <= 3:
+        # "RU/EN" says more than "2 языков", which is not even grammatical.
+        parts.append("/".join(code.upper() for code in spec.langs))
     else:
         parts.append(i18n.t("rec.langs_count", n=len(spec.langs)))
     return " · ".join(parts)
@@ -111,6 +113,8 @@ class WinDictooGUI:
 
         self._update_banner: ctk.CTkButton | None = None
         self._update_info: update.UpdateInfo | None = None
+        self._model_banner: ctk.CTkButton | None = None
+        self._model_offer: model_updates.Offer | None = None
         self._oldversions_banner: ctk.CTkButton | None = None
         self._oldversions_found: list[tuple[str, str, str]] = []
         self._theme_popup: tk.Toplevel | None = None
@@ -201,6 +205,9 @@ class WinDictooGUI:
             # banner alive across that rebuild instead of losing it silently.
             self._update_banner = None
             self._show_update_banner(self._update_info)
+        if self._model_offer is not None:
+            self._model_banner = None
+            self._show_model_banner(self._model_offer)
         if self._oldversions_found:
             self._oldversions_banner = None
             self._show_oldversions_banner()
@@ -1114,6 +1121,9 @@ class WinDictooGUI:
         self._model_ids = {model_label(m): m.id for m in engine.MODELS}
         current = engine.spec(self.cfg.model)
         mv = ctk.StringVar(value=model_label(current))
+        # Kept so a switch made from the main window (a model offer) shows
+        # here too while Settings is open.
+        self._model_var = mv
         # text_color must be explicit: CTk's default button text is white,
         # which vanishes on the white CARD background of the light theme.
         om = ctk.CTkOptionMenu(c1, values=list(self._model_ids), variable=mv, fg_color=theme.CARD,
@@ -1298,7 +1308,7 @@ class WinDictooGUI:
                       hover_color=theme.CARD_HI, text_color=theme.TEXT,
                       corner_radius=theme.RADIUS_BUTTON, border_width=1, border_color=theme.STROKE,
                       anchor="w",
-                      command=lambda: self.check_update_async(force=True)).pack(
+                      command=self._check_all_updates).pack(
             fill="x", padx=14, pady=(0, 4))
         ctk.CTkButton(c3, text=i18n.t("priv.btn_eventkauf"), fg_color=theme.CARD,
                       hover_color=theme.CARD_HI, text_color=theme.TEXT,
@@ -1310,6 +1320,12 @@ class WinDictooGUI:
         self.update_status_lbl = ctk.CTkLabel(c3, text="", font=_font(11),
                                               text_color=theme.MUTED, wraplength=460)
         self.update_status_lbl.pack(anchor="w", padx=14, pady=(0, 4))
+        # The same button checks the recognition model; its answer gets a line
+        # of its own, since the two checks finish in either order.
+        self.model_update_status_lbl = ctk.CTkLabel(c3, text="", font=_font(11),
+                                                    text_color=theme.MUTED, wraplength=460,
+                                                    justify="left")
+        self.model_update_status_lbl.pack(anchor="w", padx=14, pady=(0, 4))
         ctk.CTkFrame(c3, height=6, fg_color="transparent").pack()
 
     # ------------------------------------------------------------- setters
@@ -1418,7 +1434,13 @@ class WinDictooGUI:
         return self._model_hint(spec)
 
     def _set_model(self, label: str) -> None:
-        spec = engine.spec(self._model_ids[label])
+        self._switch_model(self._model_ids[label])
+
+    def _switch_model(self, model_id: str) -> None:
+        """Make `model_id` the model in use and start fetching it. Reached from
+        the picker in Settings and from a model offer in the main window, so
+        every Settings widget it touches may not exist."""
+        spec = engine.spec(model_id)
         self.cfg.model = spec.id
         # Picking a model that cannot do the currently selected language means
         # the user chose the model on purpose; move the language to match
@@ -1429,7 +1451,9 @@ class WinDictooGUI:
         self.cfg.save()
         self.dictation.transcriber = Transcriber(self.cfg)
         self._refresh_chips()
-        self._lang_note.configure(text=self._model_hint(spec))
+        if self._alive(getattr(self, "_lang_note", None)):
+            self._lang_note.configure(text=self._model_hint(spec))
+            self._model_var.set(model_label(spec))
         self._model_status_text(self._model_state(spec))
         # Start fetching it, while the user is still looking at Settings —
         # otherwise the first dictation after a switch pays the whole download,
@@ -1802,6 +1826,192 @@ class WinDictooGUI:
             threading.Thread(target=work, daemon=True).start()
 
         install_btn.configure(command=do_install)
+
+    # ---------------------------------------------------------- model updates
+
+    def _check_all_updates(self) -> None:
+        """The "Check for updates" button: the app and its model."""
+        self.check_update_async(force=True)
+        self.check_models_async(force=True)
+
+    def check_models_async(self, force: bool = False) -> None:
+        """Look for a newer recognition model in the background (see
+        windictoo.model_updates). Silent unless there is one; `force` is the
+        manual button, which also answers "up to date" and brings back an
+        offer dismissed with "Later"."""
+        current = engine.spec(self.cfg.model)
+        dismissed = list(self.cfg.dismissed_model_offers)
+
+        def work() -> None:
+            offer = model_updates.find_offer(current, dismissed, force=force)
+
+            def show() -> None:
+                if engine.spec(self.cfg.model).id != current.id:
+                    return  # the user switched models while we were asking
+                if offer is not None:
+                    self._show_model_banner(offer)
+                    status = self._model_offer_headline(offer)
+                else:
+                    status = i18n.t("mdl.up_to_date", model=current.title)
+                if force and self._alive(getattr(self, "model_update_status_lbl", None)):
+                    self.model_update_status_lbl.configure(text=status)
+
+            try:
+                self.root.after(0, show)
+            except RuntimeError:
+                pass  # window already gone
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _size_text(self, size_bytes: int) -> str:
+        if size_bytes <= 0:
+            return i18n.t("mdl.already_on_disk")
+        mb = size_bytes / 1_000_000
+        if mb >= 1000:
+            return i18n.t("unit.gb", n=f"{mb / 1000:.1f}".rstrip("0").rstrip("."))
+        return i18n.t("unit.mb", n=max(1, round(mb)))
+
+    def _model_offer_headline(self, offer: model_updates.Offer) -> str:
+        if offer.kind == "switch":
+            return i18n.t("mdl.switch_title", new=offer.target.title, old=offer.current.title)
+        return i18n.t("mdl.update_title", model=offer.current.title)
+
+    def _show_model_banner(self, offer: model_updates.Offer) -> None:
+        self._model_offer = offer
+        if self._model_banner is not None:
+            try:
+                self._model_banner.destroy()
+            except tk.TclError:
+                pass
+        key = "mdl.banner_switch" if offer.kind == "switch" else "mdl.banner_update"
+        banner = ctk.CTkButton(
+            self.root, text=i18n.t(key, model=offer.target.title),
+            fg_color=theme.ACCENT_DIM, hover_color=theme.ACCENT_DIM, text_color=theme.TEXT,
+            font=_font(12, "bold"), height=34, corner_radius=10,
+            command=self._open_model_offer_dialog,
+        )
+        banner.pack(fill="x", padx=20, pady=(0, 6), before=self.hero_frame)
+        self._model_banner = banner
+
+    def _hide_model_banner(self) -> None:
+        self._model_offer = None
+        if self._model_banner is not None:
+            try:
+                self._model_banner.destroy()
+            except tk.TclError:
+                pass
+            self._model_banner = None
+
+    def _open_model_offer_dialog(self) -> None:
+        offer = self._model_offer
+        if offer is None:
+            return
+        win = ctk.CTkToplevel(self.root)
+        win.title(i18n.t("mdl.dialog_title"))
+        win.geometry("460x330")
+        win.configure(fg_color=theme.BG)
+        win.transient(self.root)
+
+        size = self._size_text(offer.size_bytes)
+        if offer.kind == "switch":
+            body = i18n.t("mdl.switch_explain", why=i18n.t(f"mdl.why.{offer.target.id}"),
+                          size=size, old=offer.current.title)
+            action = i18n.t("mdl.btn_switch", model=offer.target.title)
+        else:
+            body = i18n.t("mdl.update_explain", model=offer.current.title, size=size)
+            action = i18n.t("mdl.btn_update")
+
+        ctk.CTkLabel(win, text=self._model_offer_headline(offer), font=_font(16, "bold"),
+                     text_color=theme.TEXT, wraplength=420, justify="left").pack(
+            anchor="w", padx=20, pady=(20, 6))
+        ctk.CTkLabel(win, text=body, font=_font(12), text_color=theme.TEXT,
+                     wraplength=420, justify="left").pack(anchor="w", padx=20)
+
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill="x", padx=20, pady=20, side="bottom")
+
+        def close() -> None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        def later() -> None:
+            if offer.key not in self.cfg.dismissed_model_offers:
+                self.cfg.dismissed_model_offers.append(offer.key)
+                self.cfg.save()
+            self._hide_model_banner()
+            close()
+
+        def accept() -> None:
+            self._hide_model_banner()
+            close()
+            if offer.kind == "switch":
+                # Fetches it too, with the download bar on the hero card.
+                self._switch_model(offer.target.id)
+            else:
+                self._apply_model_update(offer.update)
+
+        ctk.CTkButton(btns, text=action, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
+                      text_color=theme.ON_ACCENT, font=_font(13, "bold"),
+                      command=accept).pack(side="right")
+        ctk.CTkButton(btns, text=i18n.t("common.later"), fg_color="transparent",
+                      hover_color=theme.CARD, text_color=theme.MUTED,
+                      command=later).pack(side="left")
+
+        # As tall as the text: the explanation runs from three lines in
+        # Russian to six in French, and a fixed height either clips it or
+        # leaves half the window empty.
+        try:
+            win.update_idletasks()
+            scale = ctk.ScalingTracker.get_window_scaling(win)
+            win.geometry(f"460x{int(win.winfo_reqheight() / scale) + 8}")
+        except Exception:  # noqa: BLE001 - sizing must never break the dialog
+            pass
+
+    def _apply_model_update(self, upd: model_updates.RevisionUpdate) -> None:
+        """Fetch a model's new revision with the download bar running, then
+        load it. Until the download completes the old revision stays on disk
+        and in memory, so dictation keeps working throughout."""
+        model = upd.model
+        total_mb = max(1.0, upd.size_bytes / 1_000_000)
+        start = engine.bytes_on_disk(model)
+        done = threading.Event()
+        failure: list[BaseException] = []
+
+        def work() -> None:
+            try:
+                model_updates.apply(upd)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("model update failed")
+                failure.append(exc)
+            finally:
+                done.set()
+
+        def tick() -> None:
+            if self._closing:
+                return
+            if not done.is_set():
+                fetched = max(0, engine.bytes_on_disk(model) - start) / 1_000_000
+                fetched = min(fetched, total_mb)
+                self._show_model_bar(fetched / total_mb, fetched, total_mb)
+                self.root.after(300, tick)
+                return
+            self._hide_model_bar()
+            if failure:
+                self.sub_lbl.configure(text=i18n.t("mdl.update_failed", error=failure[0]))
+                return
+            if engine.spec(self.cfg.model).id == model.id:
+                # A fresh transcriber resolves the model again, now to the
+                # new revision; the old one goes with the old instance.
+                self.dictation.transcriber = Transcriber(self.cfg)
+                self._start_model_load()
+            self.sub_lbl.configure(text=i18n.t("mdl.updated", model=model.title))
+            self.root.after(4000, self._clear_sub_if_idle)
+
+        self.sub_lbl.configure(text=i18n.t("mdl.updating", model=model.title))
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(300, tick)
 
     # ----------------------------------------------------------- old installs
 

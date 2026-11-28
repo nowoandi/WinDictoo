@@ -1619,6 +1619,304 @@ def test_model_catalogue_filters_by_language():
     assert "gigaam-v3-ru" in {m.id for m in engine.models_for("ru")}
 
 
+# ---------------------------------------------------------------- GigaAM v4
+
+
+def test_ctc_collapses_repeats_before_dropping_blanks():
+    """A doubled letter is two labels with a blank between them; dropping
+    blanks first would merge it into one ("каса" for "касса")."""
+    from windictoo import engine
+
+    tokens = {0: "к", 1: "а", 2: "с", 3: " "}
+    blank = 9
+    frames = [0, 0, 1, 2, blank, 2, 2, 1, blank, blank, 3]
+    log_probs = np.full((len(frames) + 2, 10), -9.0, dtype=np.float32)
+    for i, label in enumerate(frames):
+        log_probs[i, label] = 0.0
+    # The two padded frames past the encoded length must not be read.
+    log_probs[len(frames):, 0] = 0.0
+    assert engine.ctc_greedy(log_probs, len(frames), blank, tokens) == "касса "
+
+
+def test_a_long_dictation_is_cut_at_its_quietest_stretch():
+    from windictoo import engine
+
+    rng = np.random.default_rng(0)
+    rate = engine.SAMPLE_RATE
+    audio = (rng.standard_normal(150 * rate) * 0.1).astype(np.float32)
+    audio[90 * rate: 91 * rate] = 0.0  # the pause between two sentences
+    pieces = engine.split_long(audio)
+    assert len(pieces) == 2
+    assert 90 * rate <= pieces[0].size <= 91 * rate
+    assert all(p.size <= 120 * rate for p in pieces)
+    assert np.array_equal(np.concatenate(pieces), audio), "nothing lost, nothing repeated"
+
+
+def test_an_ordinary_dictation_is_recognised_in_one_pass():
+    from windictoo import engine
+
+    audio = np.zeros(119 * engine.SAMPLE_RATE, dtype=np.float32)
+    assert len(engine.split_long(audio)) == 1
+
+
+def test_a_pinned_model_is_found_without_a_main_ref(tmp_path, monkeypatch):
+    """Fetching by commit writes no refs/main; is_on_disk used to read only
+    that, and would have called a complete download missing."""
+    from windictoo import engine
+
+    monkeypatch.setattr(engine, "ONNX_MODELS_DIR", tmp_path)
+    spec = engine.ModelSpec("pinned", engine.CTC, "pkg", "Pinned", 1, "someone/pinned",
+                            ("ru",), False, revision="abc123", files=("pkg/model.int8.onnx",))
+    package = engine.model_dir(spec) / "snapshots" / "abc123" / "pkg"
+    package.mkdir(parents=True)
+    (package / "model.int8.onnx").write_bytes(b"\0" * 600_000)
+    assert engine.snapshot_dir(spec) == package.parent
+    assert engine.is_on_disk(spec)
+
+
+def test_gigaam_v4_is_pinned_and_handles_russian_and_english():
+    from windictoo import engine
+
+    v4 = engine.spec("gigaam-v4")
+    assert v4.engine == engine.CTC
+    assert v4.revision and len(v4.revision) == 40, "a third-party export must stay pinned"
+    assert v4.supports("ru") and v4.supports("en") and not v4.supports("de")
+    assert v4.honors_language is False
+    assert {f.split("/")[-1] for f in v4.files} == {
+        "preprocessor.onnx", "model.int8.onnx", "tokens.txt"}
+
+
+def test_every_successor_exists_and_says_why_it_is_better():
+    from windictoo import engine, model_updates
+
+    ids = {m.id for m in engine.MODELS}
+    for m in engine.MODELS:
+        if m.successor is None:
+            continue
+        assert m.successor in ids and m.successor != m.id
+        key = f"mdl.why.{m.successor}"
+        assert key in i18n.STRINGS, f"{key} missing: the offer dialog would show the raw key"
+        # No chains back to itself: an offer must lead somewhere new.
+        seen, step = {m.id}, model_updates.successor_of(m)
+        while step is not None:
+            assert step.id not in seen
+            seen.add(step.id)
+            step = model_updates.successor_of(step)
+
+
+def test_the_wizard_recommends_gigaam_v4_for_russian_only():
+    from windictoo import onboarding
+
+    assert onboarding._models("ru")[0][1] == "gigaam-v4"
+    assert onboarding._models("en")[0][1] == "parakeet-v3"
+    assert "gigaam-v4" not in {mid for _, mid in onboarding._models("de")}
+
+
+def test_a_two_language_model_is_labelled_with_its_codes():
+    from windictoo import engine
+    from windictoo.gui import model_label
+
+    assert "RU/EN" in model_label(engine.spec("gigaam-v4"))
+
+
+# ------------------------------------------------------------- model updates
+
+
+class _NoNetwork:
+    def model_info(self, *a, **k):
+        raise AssertionError("this check must not need the network")
+
+
+class _Sibling:
+    def __init__(self, name: str, ident: str, lfs: bool = False) -> None:
+        self.rfilename = name
+        self.blob_id = None if lfs else ident
+        self.lfs = type("L", (), {"sha256": ident})() if lfs else None
+
+
+class _Hub:
+    """model_info for two revisions of one repository."""
+
+    def __init__(self, main_sha: str, revisions: dict[str, list[_Sibling]]) -> None:
+        self.main_sha = main_sha
+        self.revisions = revisions
+        self.calls: list[str | None] = []
+
+    def model_info(self, repo, revision=None, files_metadata=False):
+        self.calls.append(revision)
+        sha = revision or self.main_sha
+        if sha not in self.revisions:
+            from huggingface_hub.errors import RevisionNotFoundError
+            raise RevisionNotFoundError("gone")
+        return type("Info", (), {"sha": sha, "siblings": self.revisions[sha]})()
+
+
+def _installed(tmp_path, monkeypatch, files: dict[str, bytes], sha: str = "old"):
+    """A Whisper-style model on disk at revision `sha`."""
+    from windictoo import engine
+
+    monkeypatch.setattr(engine, "MODELS_DIR", tmp_path)
+    spec = engine.spec("small")
+    root = engine.model_dir(spec)
+    (root / "refs").mkdir(parents=True)
+    (root / "refs" / "main").write_text(sha)
+    for name, data in files.items():
+        path = root / "snapshots" / sha / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    monkeypatch.setattr(engine, "is_on_disk", lambda m: True)
+    return spec
+
+
+def _dry_run(monkeypatch, sizes: dict[str, int]):
+    import huggingface_hub
+
+    def fake(repo, **kwargs):
+        assert kwargs.get("dry_run"), "the check must never download for real"
+        return [type("I", (), {"file_size": sizes[f], "will_download": True})()
+                for f in kwargs["allow_patterns"]]
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake)
+
+
+def test_gigaam_v3_is_offered_v4_without_asking_the_network(monkeypatch):
+    from windictoo import engine, model_updates
+
+    monkeypatch.setattr(engine, "is_on_disk", lambda m: False)
+    offer = model_updates.find_offer(engine.spec("gigaam-v3-ru"), [], api=_NoNetwork())
+    assert offer is not None and offer.kind == "switch"
+    assert offer.target.id == "gigaam-v4"
+    assert offer.size_bytes == engine.spec("gigaam-v4").size_mb * 1_000_000
+
+
+def test_a_dismissed_successor_stays_quiet_until_asked(monkeypatch):
+    from windictoo import engine, model_updates
+
+    monkeypatch.setattr(engine, "is_on_disk", lambda m: True)
+    v3 = engine.spec("gigaam-v3-ru")
+    # Dismissed, and nothing else to offer: v3 has no newer revision here.
+    monkeypatch.setattr(model_updates, "check_revision", lambda m, api=None: None)
+    assert model_updates.find_offer(v3, ["gigaam-v4"]) is None
+    forced = model_updates.find_offer(v3, ["gigaam-v4"], force=True)
+    assert forced is not None and forced.target.id == "gigaam-v4"
+    assert forced.size_bytes == 0, "already downloaded: nothing to fetch"
+
+
+def test_a_new_revision_that_changes_the_weights_is_offered(tmp_path, monkeypatch):
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"config.json": b"{}", "model.bin": b"w"})
+    hub = _Hub("new", {
+        "old": [_Sibling("config.json", "c1"), _Sibling("model.bin", "w1", lfs=True)],
+        "new": [_Sibling("config.json", "c1"), _Sibling("model.bin", "w2", lfs=True),
+                _Sibling("README.md", "r2")],
+    })
+    _dry_run(monkeypatch, {"config.json": 2, "model.bin": 484_000_000})
+    update = model_updates.check_revision(spec, api=hub)
+    assert update is not None
+    assert (update.local_sha, update.remote_sha) == ("old", "new")
+    assert update.files == ("config.json", "model.bin"), "only what the model uses"
+    assert update.size_bytes == 484_000_002
+    assert update.key == "small@new"
+
+
+def test_a_commit_that_only_touches_the_readme_is_not_an_update(tmp_path, monkeypatch):
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"config.json": b"{}", "model.bin": b"w"})
+    hub = _Hub("new", {
+        "old": [_Sibling("config.json", "c1"), _Sibling("model.bin", "w1", lfs=True)],
+        "new": [_Sibling("config.json", "c1"), _Sibling("model.bin", "w1", lfs=True),
+                _Sibling("README.md", "r2")],
+    })
+    assert model_updates.check_revision(spec, api=hub) is None
+
+
+def test_the_same_revision_costs_one_question(tmp_path, monkeypatch):
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"model.bin": b"w"})
+    hub = _Hub("old", {"old": [_Sibling("model.bin", "w1", lfs=True)]})
+    assert model_updates.check_revision(spec, api=hub) is None
+    assert hub.calls == [None]
+
+
+def test_a_file_gone_upstream_is_not_offered(tmp_path, monkeypatch):
+    """Fetching names that no longer exist would leave half a model."""
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"config.json": b"{}", "model.bin": b"w"})
+    hub = _Hub("new", {
+        "old": [_Sibling("config.json", "c1"), _Sibling("model.bin", "w1", lfs=True)],
+        "new": [_Sibling("config.json", "c2"), _Sibling("model.safetensors", "w2", lfs=True)],
+    })
+    assert model_updates.check_revision(spec, api=hub) is None
+
+
+def test_pinned_and_missing_models_never_ask_about_revisions(monkeypatch):
+    from windictoo import engine, model_updates
+
+    assert model_updates.check_revision(engine.spec("gigaam-v4"), api=_NoNetwork()) is None
+    monkeypatch.setattr(engine, "snapshot_dir", lambda m: None)
+    assert model_updates.check_revision(engine.spec("small"), api=_NoNetwork()) is None
+
+
+def test_no_network_means_no_offer_not_an_error(tmp_path, monkeypatch):
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"model.bin": b"w"})
+
+    class Offline:
+        def model_info(self, *a, **k):
+            raise ConnectionError("offline")
+
+    assert model_updates.check_revision(spec, api=Offline()) is None
+    assert model_updates.find_offer(spec, [], api=Offline()) is None
+
+
+def test_a_dismissed_revision_comes_back_when_the_repository_moves_again(tmp_path, monkeypatch):
+    from windictoo import model_updates
+
+    spec = _installed(tmp_path, monkeypatch, {"model.bin": b"w"})
+    hub = _Hub("new", {"old": [_Sibling("model.bin", "w1", lfs=True)],
+                       "new": [_Sibling("model.bin", "w2", lfs=True)]})
+    _dry_run(monkeypatch, {"model.bin": 10})
+    assert model_updates.find_offer(spec, ["small@new"], api=hub) is None
+    hub.revisions["newer"] = [_Sibling("model.bin", "w3", lfs=True)]
+    hub.main_sha = "newer"
+    offer = model_updates.find_offer(spec, ["small@new"], api=hub)
+    assert offer is not None and offer.kind == "update" and offer.key == "small@newer"
+
+
+def test_whisper_loads_what_is_on_disk_without_asking_the_hub(monkeypatch):
+    """faster-whisper asks the Hub on every load and fetches a new revision
+    unasked; the update now waits for the user to agree to it."""
+    import faster_whisper
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from windictoo import engine
+
+    calls = []
+
+    class FakeWhisper:
+        def __init__(self, *a, local_files_only=False, **k):
+            calls.append(local_files_only)
+            if local_files_only and missing:
+                raise LocalEntryNotFoundError("not cached")
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisper)
+    cfg = Config(model="small")
+
+    missing = False
+    engine.FasterWhisperEngine(cfg, engine.spec("small")).load()
+    assert calls == [True], "a cached model loads without the network"
+
+    calls.clear()
+    missing = True
+    engine.FasterWhisperEngine(cfg, engine.spec("small")).load()
+    assert calls == [True, False], "a model not yet on disk is still fetched"
+
+
 if __name__ == "__main__":
     # Этот файл — pytest-модуль без собственного раннера: прямой запуск
     # `python tests/test_pipeline.py` выполнял только импорты и выходил с 0,

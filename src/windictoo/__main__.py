@@ -198,6 +198,9 @@ def main() -> int:
     # startup, never nags twice about a version the user already dismissed.
     gui.root.after(3000, gui.check_update_async)
     gui.root.after(3500, gui.check_old_installs_async)
+    # The same for the recognition model: a newer revision of it, or a newer
+    # model that replaces it (see windictoo.model_updates).
+    gui.root.after(5000, gui.check_models_async)
     if args.tray_only:
         gui.hide_to_tray()
 

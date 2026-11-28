@@ -14,10 +14,16 @@ Two backends sit behind one interface:
 onnxruntime is already a faster-whisper dependency — it runs Silero VAD —
 so the second backend costs the packaged build essentially nothing.
 
-Neither onnx model takes a language argument: GigaAM is Russian-only and
-Parakeet detects the language itself. `ModelSpec.honors_language` records
-that, so the interface can grey out the picker instead of silently ignoring
-what the user chose.
+A third, **plain CTC over onnxruntime**, runs GigaAM v4 (27.11.2026): onnx-asr
+0.12 cannot load its new architecture yet, and the official weights are
+PyTorch only. The ONNX export used here is a third party's, so it is pinned to
+the revision whose files were checked (see ModelSpec.revision) — what runs on
+a user's machine changes only when a WinDictoo release moves the pin.
+
+None of the onnx models takes a language argument: GigaAM v3 is Russian-only,
+GigaAM v4 handles Russian and English, and Parakeet detects the language
+itself. `ModelSpec.honors_language` records that, so the interface can grey
+out the picker instead of silently ignoring what the user chose.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ SAMPLE_RATE = 16000
 
 WHISPER = "whisper"
 ONNX = "onnx"
+CTC = "onnx-ctc"
 
 # The 25 European languages Parakeet TDT 0.6B v3 was trained on. Only the
 # overlap with the app's own picker (windictoo.gui.LANGS) is ever shown, but
@@ -71,6 +78,17 @@ class ModelSpec:
     # False when the model ignores Config.language (picks or fixes it itself).
     honors_language: bool
     quantization: str | None = None
+    # A commit of hf_repo to stay on. Set for repositories outside the model
+    # authors' and the backend's own hands, where a silent push would
+    # otherwise reach every user; None follows the repository's main branch,
+    # and model_updates offers its new revisions.
+    revision: str | None = None
+    # The files to fetch, for backends that do not pick their own (CTC).
+    files: tuple[str, ...] = ()
+    # Id of the catalogue entry that replaces this one. model_updates turns it
+    # into an offer to switch, so a user on GigaAM v3 learns that v4 exists
+    # without reading release notes.
+    successor: str | None = None
 
     def supports(self, lang: str) -> bool:
         """`lang` is a Whisper-style code, or "auto"."""
@@ -101,9 +119,22 @@ MODELS: tuple[ModelSpec, ...] = (
               "Systran/faster-whisper-medium", None, True),
     ModelSpec("large-v3", WHISPER, "large-v3", "Whisper large-v3", 3000,
               "Systran/faster-whisper-large-v3", None, True),
+    # Checked on 28.11.2026 against GigaAM v3 on the same synthesized clips
+    # (Russian with numbers, a 52-second passage, English): never worse, and
+    # English went from "Latest Bild Report Befor the Meading" to correct. The
+    # pin is the revision those files came from; their SHA-256 matched the
+    # repository's own SHA256SUMS.
+    ModelSpec(
+        "gigaam-v4", CTC, "ctc-e2e", "GigaAM v4", 243,
+        "ai-babai/gigaam-v4-onnx", ("ru", "en"), False, quantization="int8",
+        revision="b383b237364db47ff2e0682cde51be5396c97b7b",
+        files=("ctc-e2e/preprocessor.onnx", "ctc-e2e/model.int8.onnx",
+               "ctc-e2e/tokens.txt"),
+    ),
     ModelSpec(
         "gigaam-v3-ru", ONNX, "gigaam-v3-e2e-rnnt", "GigaAM v3", 216,
         "istupakov/gigaam-v3-onnx", ("ru",), False, quantization="int8",
+        successor="gigaam-v4",
     ),
     ModelSpec(
         "parakeet-v3", ONNX, "nemo-parakeet-tdt-0.6b-v3", "Parakeet v3", 639,
@@ -139,10 +170,14 @@ def models_for(lang: str) -> tuple[ModelSpec, ...]:
 # ------------------------------------------------------------ download progress
 
 
+def cache_root(model: ModelSpec) -> Path:
+    """The huggingface_hub cache this model's backend downloads into."""
+    return MODELS_DIR if model.engine == WHISPER else ONNX_MODELS_DIR
+
+
 def model_dir(model: ModelSpec) -> Path:
     """Where huggingface_hub puts this model's files."""
-    root = ONNX_MODELS_DIR if model.engine == ONNX else MODELS_DIR
-    return root / ("models--" + model.hf_repo.replace("/", "--"))
+    return cache_root(model) / ("models--" + model.hf_repo.replace("/", "--"))
 
 
 def bytes_on_disk(model: ModelSpec) -> int:
@@ -185,10 +220,14 @@ _WEIGHT_SHARE = 0.5
 def snapshot_dir(model: ModelSpec) -> Path | None:
     """The cached revision huggingface_hub would resolve this model to."""
     directory = model_dir(model)
-    try:
-        sha = (directory / "refs" / "main").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
+    if model.revision is not None:
+        # Fetched by commit, so huggingface_hub wrote no "refs/main" at all.
+        sha = model.revision
+    else:
+        try:
+            sha = (directory / "refs" / "main").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
     snapshot = directory / "snapshots" / sha
     return snapshot if snapshot.is_dir() else None
 
@@ -241,18 +280,33 @@ class FasterWhisperEngine:
             return
         from faster_whisper import WhisperModel
 
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
         log.info(
             "loading %s (%s, %d threads)",
             self.model.backend, self.cfg.compute_type, self.cfg.threads,
         )
-        self._impl = WhisperModel(
-            self.model.backend,
-            device="cpu",
-            compute_type=self.cfg.compute_type,
-            cpu_threads=self.cfg.threads,
-            download_root=str(MODELS_DIR),
-        )
+
+        def build(local_only: bool):
+            return WhisperModel(
+                self.model.backend,
+                device="cpu",
+                compute_type=self.cfg.compute_type,
+                cpu_threads=self.cfg.threads,
+                download_root=str(MODELS_DIR),
+                local_files_only=local_only,
+            )
+
+        # What is on disk first, the network only for a model that is not.
+        # faster-whisper asks the Hub on every load by default, so each start
+        # cost a round trip, and a new revision upstream would have been
+        # downloaded unasked — gigabytes for large-v3 — in the middle of
+        # starting up. New revisions are offered by model_updates instead.
+        try:
+            self._impl = build(local_only=True)
+        except LocalEntryNotFoundError:
+            self._impl = build(local_only=False)
         log.info("model loaded")
 
     def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
@@ -305,7 +359,123 @@ class OnnxAsrEngine:
         return text, self.model.fixed_language
 
 
+def fetch(model: ModelSpec, files: list[str], *, local_only: bool) -> Path:
+    """Snapshot `files` of this model's repository, at its pinned revision if
+    it has one; returns the snapshot folder."""
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(
+        model.hf_repo, revision=model.revision, cache_dir=cache_root(model),
+        allow_patterns=files, local_files_only=local_only,
+    ))
+
+
+# One pass handled 3.5 minutes of speech without losing a word (11.8 s on four
+# threads), but attention grows faster than the audio does. Past this the
+# recording is cut at its quietest stretch, which in dictation is a pause.
+_CTC_MAX_SAMPLES = 120 * SAMPLE_RATE
+_CTC_MIN_SAMPLES = 60 * SAMPLE_RATE
+_CTC_PAUSE_WINDOW = SAMPLE_RATE // 2
+
+
+def split_long(audio: np.ndarray) -> list[np.ndarray]:
+    """Cut `audio` into pieces no longer than _CTC_MAX_SAMPLES, each cut in
+    the quietest half second between one and two minutes into the rest."""
+    pieces = []
+    while audio.size > _CTC_MAX_SAMPLES:
+        span = audio[_CTC_MIN_SAMPLES:_CTC_MAX_SAMPLES]
+        n = span.size // _CTC_PAUSE_WINDOW
+        energy = np.square(span[: n * _CTC_PAUSE_WINDOW]).reshape(n, -1).mean(axis=1)
+        cut = _CTC_MIN_SAMPLES + int(np.argmin(energy)) * _CTC_PAUSE_WINDOW + _CTC_PAUSE_WINDOW // 2
+        pieces.append(audio[:cut])
+        audio = audio[cut:]
+    pieces.append(audio)
+    return pieces
+
+
+def ctc_greedy(log_probs: np.ndarray, length: int, blank: int, tokens: dict[int, str]) -> str:
+    """Best label per frame, repeats collapsed, then blanks dropped — in that
+    order, or a doubled letter separated by a blank ("сс") would merge."""
+    labels = log_probs[:length].argmax(axis=-1)
+    out = []
+    previous = None
+    for label in labels.tolist():
+        if label != previous and label != blank:
+            out.append(tokens.get(label, ""))
+        previous = label
+    return "".join(out)
+
+
+class OnnxCtcEngine:
+    """A CTC package of three files: a feature extractor graph, the acoustic
+    model graph, and the token table. The contract is the export's own
+    (ctc-e2e/USAGE.md): waveforms in, 64-bin log-mel features out; features
+    in, per-frame log-probabilities out; U+2581 is a space."""
+
+    def __init__(self, cfg: Config, model: ModelSpec) -> None:
+        self.cfg = cfg
+        self.model = model
+        self._frontend = None
+        self._asr = None
+        self._blank = 0
+        self._tokens: dict[int, str] = {}
+
+    def load(self) -> None:
+        if self._asr is not None:
+            return
+        import onnxruntime
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        ONNX_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        files = list(self.model.files)
+        try:
+            root = fetch(self.model, files, local_only=True)
+        except LocalEntryNotFoundError:
+            root = fetch(self.model, files, local_only=False)
+        package = root / self.model.backend
+        opts = onnxruntime.SessionOptions()
+        opts.intra_op_num_threads = self.cfg.threads
+        log.info(
+            "loading %s/%s (%s, %d threads)",
+            self.model.hf_repo, self.model.backend, self.model.quantization, self.cfg.threads,
+        )
+        providers = ["CPUExecutionProvider"]
+        graph = next(Path(f).name for f in files if Path(f).name.startswith("model."))
+        frontend = onnxruntime.InferenceSession(str(package / "preprocessor.onnx"), opts,
+                                                providers=providers)
+        asr = onnxruntime.InferenceSession(str(package / graph), opts, providers=providers)
+        tokens = {}
+        for line in (package / "tokens.txt").read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                token, index = line.rsplit(" ", 1)
+                tokens[int(index)] = token.replace("▁", " ")
+        self._blank = int(asr.get_modelmeta().custom_metadata_map["blank_id"])
+        self._tokens = tokens
+        self._frontend = frontend
+        self._asr = asr
+        log.info("model loaded")
+
+    def _recognize(self, audio: np.ndarray) -> str:
+        features, lengths = self._frontend.run(None, {
+            "waveforms": audio[None, :].astype(np.float32, copy=False),
+            "waveform_lengths": np.array([audio.size], dtype=np.int64),
+        })
+        log_probs, encoded = self._asr.run(None, {"features": features, "feature_lengths": lengths})
+        return ctc_greedy(log_probs[0], int(encoded[0]), self._blank, self._tokens).strip()
+
+    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
+        self.load()
+        # The export rejects nothing shorter, but 20 ms is its stated floor and
+        # a stray tap of the hotkey records less than that.
+        if audio.size < SAMPLE_RATE // 50:
+            return "", self.model.fixed_language
+        text = " ".join(t for t in (self._recognize(p) for p in split_long(audio)) if t)
+        return text, self.model.fixed_language
+
+
 def make(cfg: Config, model: ModelSpec) -> Engine:
+    if model.engine == CTC:
+        return OnnxCtcEngine(cfg, model)
     if model.engine == ONNX:
         return OnnxAsrEngine(cfg, model)
     return FasterWhisperEngine(cfg, model)

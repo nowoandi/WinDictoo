@@ -93,7 +93,8 @@ class Config:
     input_device_name: str | None = None
 
     # An id from windictoo.engine.MODELS — the Whisper sizes ("small",
-    # "large-v3", ...) plus the onnx entries ("gigaam-v3-ru", "parakeet-v3").
+    # "large-v3", ...) plus the onnx entries ("gigaam-v4", "gigaam-v3-ru",
+    # "parakeet-v3").
     # An unrecognised value degrades to Whisper small; see engine.spec().
     model: str = "small"
     # Whisper/CTranslate2 only; the onnx models carry their own quantisation.
@@ -150,6 +151,10 @@ class Config:
     # Set when the user dismisses an update banner ("Позже") so the same
     # version doesn't nag again on every startup; cleared once they update.
     skipped_update_version: str = ""
+    # The same for recognition models (see windictoo.model_updates): a
+    # successor's id ("gigaam-v4"), or "<model>@<commit>" for a new revision,
+    # so a revision pushed after the one dismissed is offered again.
+    dismissed_model_offers: list[str] = field(default_factory=list)
 
     # One-shot cleanup of autostart leftovers from old app names (VoxWin,
     # WnDic) — only ever useful on a machine upgraded across renames, a
