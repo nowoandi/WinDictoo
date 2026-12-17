@@ -28,7 +28,7 @@ _NAMED_KEYS = {
     "enter": keyboard.Key.enter,
     "tab": keyboard.Key.tab,
     "esc": keyboard.Key.esc,
-    **{f"f{i}": getattr(keyboard.Key, f"f{i}") for i in range(1, 13)},
+    **{f"f{i}": getattr(keyboard.Key, f"f{i}") for i in range(1, 25)},
 }
 
 # --- Windows virtual-key codes for low-level suppression ---------------------
@@ -55,7 +55,7 @@ def token_to_vk(token: str) -> int | None:
         return _NAMED_VK[t]
     if len(t) >= 2 and t[0] == "f" and t[1:].isdigit():
         n = int(t[1:])
-        if 1 <= n <= 12:
+        if 1 <= n <= 24:
             return 0x70 + (n - 1)
     if len(t) == 1:
         return ord(t.upper())
