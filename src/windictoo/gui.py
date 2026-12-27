@@ -19,8 +19,9 @@ from . import (autostart, engine, i18n, insert as _insert, model_updates, oldver
 from .app import Dictation, State
 from .config import CONFIG_DIR, LOG_PATH, Config
 from .hotkey import SINGLE_KEY, describe
+from .overlay import Overlay
 from .transcribe import ModelNotDownloaded, Transcriber
-from .widgets import Equalizer, MicIndicator, aa_image
+from .widgets import Equalizer, MicIndicator
 
 log = logging.getLogger(__name__)
 
@@ -121,14 +122,7 @@ class WinDictooGUI:
         self._theme_popup: tk.Toplevel | None = None
         self._lang_popup: tk.Toplevel | None = None
         self.settings_win: ctk.CTkToplevel | None = None
-        self.overlay: tk.Toplevel | None = None
-        self._ov_dot = None
-        self._ov_dot_photo = None
-        self._ov_label = None
-        self._ov_msg = None
-        self._ov_eq = None
-        self._ov_stop = None
-        self._ov_stop_photo = None
+        self.overlay: Overlay | None = None
 
         # Log exceptions raised inside tk callbacks — a windowed .exe has no
         # console, so otherwise they would vanish silently.
@@ -431,8 +425,8 @@ class WinDictooGUI:
         if self.dictation.state is State.RECORDING:
             lvl = self.dictation.recorder.level
             self.eq.set_level(lvl)
-            if self._ov_eq is not None:
-                self._ov_eq.set_level(lvl)
+            if self.overlay is not None:
+                self.overlay.set_level(lvl)
             self.root.after(50, self._pump_level)
         else:
             self.eq.set_active(False)
@@ -553,162 +547,15 @@ class WinDictooGUI:
     def _render_overlay(self, state: State) -> None:
         if state is State.IDLE:
             if self.overlay is not None:
-                self.overlay.withdraw()
+                self.overlay.hide()
             return
         if self.overlay is None:
-            self._build_overlay()
-        self.overlay.deiconify()
-        self._position_overlay(self.overlay)
-        self.overlay.lift()
-        self._ov_dot.delete("all")
-        col = theme.STATE_COLOR.get(state, theme.ACCENT)
-        self._ov_dot_photo = aa_image(24, 24, theme.CARD,
-                                      lambda d, k, col=col: d.ellipse([3 * k, 3 * k, 21 * k, 21 * k], fill=col))
-        self._ov_dot.create_image(0, 0, anchor="nw", image=self._ov_dot_photo)
-        self._ov_label.configure(text=self._live_state_label(state))
-        self._ov_msg.configure(text=self.dictation.message or self._default_sub(state))
-        self._ov_eq.set_active(state is State.RECORDING)
-        self._draw_overlay_button(hover=False)
-        if self._waiting_for_model(state):
-            self._spin_overlay()
-
-    def _spin_overlay(self, angle: int = 0) -> None:
-        """Turn the overlay dot into a rotating arc while the model loads.
-
-        A still dot through a load that can run for minutes reads as a frozen
-        app — which is exactly the "is it working or not?" this is here to
-        answer. Stops on its own as soon as the state moves on; _render_overlay
-        then paints the plain dot again.
-        """
-        if self._closing or self.overlay is None:
-            return
-        if not self._waiting_for_model(self.dictation.state):
-            return
-        col = theme.STATE_COLOR.get(State.TRANSCRIBING, theme.ACCENT)
-        self._ov_dot.delete("all")
-        self._ov_dot_photo = aa_image(
-            24, 24, theme.CARD,
-            lambda d, k, a=angle: d.arc([3 * k, 3 * k, 21 * k, 21 * k],
-                                        a, a + 110, fill=col, width=3 * k))
-        self._ov_dot.create_image(0, 0, anchor="nw", image=self._ov_dot_photo)
-        try:
-            self.root.after(80, lambda: self._spin_overlay((angle + 35) % 360))
-        except RuntimeError:
-            pass  # mainloop already stopped
-
-    def _build_overlay(self) -> None:
-        ov = tk.Toplevel(self.root)
-        ov.overrideredirect(True)
-        ov.attributes("-topmost", True)
-        w, h = 326, 82
-        sw, sh = ov.winfo_screenwidth(), ov.winfo_screenheight()
-        ov.geometry(f"{w}x{h}+{(sw - w) // 2}+{sh - 170}")
-        self._ov_w, self._ov_h = w, h
-        ov.configure(bg=theme.CARD)
-        wrap = tk.Frame(ov, bg=theme.CARD)
-        wrap.pack(fill="both", expand=True)
-        row = tk.Frame(wrap, bg=theme.CARD)
-        row.pack(fill="both", expand=True, padx=16, pady=11)
-
-        self._ov_dot = tk.Canvas(row, width=24, height=24, bg=theme.CARD, highlightthickness=0)
-        self._ov_dot.pack(side="left", padx=(2, 10))
-        # Stop button — far right; equalizer to its left with a clear gap.
-        stop = tk.Canvas(row, width=40, height=40, bg=theme.CARD, highlightthickness=0, cursor="hand2")
-        self._ov_stop = stop
-        self._draw_overlay_button(hover=False)
-        stop.bind("<Button-1>", lambda e: self._overlay_stop())
-        stop.bind("<Enter>", lambda e: self._draw_overlay_button(hover=True))
-        stop.bind("<Leave>", lambda e: self._draw_overlay_button(hover=False))
-        stop.pack(side="right", padx=(0, 2))
-        self._ov_eq = Equalizer(row, width=54, height=40, bars=7, bg=theme.CARD)
-        self._ov_eq.pack(side="right", padx=(0, 14))
-        col = tk.Frame(row, bg=theme.CARD)
-        col.pack(side="left", fill="both", expand=True)
-        self._ov_label = tk.Label(col, text="", bg=theme.CARD, fg=theme.TEXT,
-                                  font=("Segoe UI", 12, "bold"), anchor="w")
-        self._ov_label.pack(anchor="w")
-        self._ov_msg = tk.Label(col, text="", bg=theme.CARD, fg=theme.MUTED,
-                                font=("Segoe UI", 9), anchor="w")
-        self._ov_msg.pack(anchor="w")
-
-        for wgt in (wrap, row, col, self._ov_label, self._ov_msg, self._ov_dot):
-            wgt.bind("<Button-1>", self._ov_drag_start)
-            wgt.bind("<B1-Motion>", self._ov_drag_move)
-        self.overlay = ov
-        # Round the window itself via the Win32 region API (stable, unlike a
-        # transparent-colour key which can destabilise a borderless window).
-        self.root.after(30, lambda: self._round_window(ov, w, h))
-
-    def _position_overlay(self, ov) -> None:
-        """Centre the overlay near the bottom of the desktop, just above the
-        taskbar. Positions the real window via SetWindowPos (physical pixels)
-        because tk's geometry multiplies by the DPI scale and pushes it off."""
-        try:
-            import ctypes
-
-            class RECT(ctypes.Structure):
-                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-            u = ctypes.windll.user32
-            ov.update_idletasks()
-            hwnd = u.GetAncestor(ov.winfo_id(), 2) or ov.winfo_id()
-            work = RECT()
-            u.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
-            win = RECT()
-            u.GetWindowRect(hwnd, ctypes.byref(win))
-            ww, hh = win.right - win.left, win.bottom - win.top
-            x = work.left + (work.right - work.left - ww) // 2
-            y = work.bottom - hh - 12
-            # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-            u.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0, 0x0001 | 0x0004 | 0x0010)
-        except Exception:  # noqa: BLE001
-            pass
-
-    @staticmethod
-    def _round_window(ov, w, h, r=32) -> None:
-        try:
-            import ctypes
-
-            # GA_ROOT (2) gives the real top-level HWND of the borderless window.
-            hwnd = ctypes.windll.user32.GetAncestor(ov.winfo_id(), 2)
-            if not hwnd:
-                hwnd = ov.winfo_id()
-            rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r)
-            ctypes.windll.user32.SetWindowRgn(hwnd, rgn, True)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _draw_overlay_button(self, hover: bool = False) -> None:
-        # Green button that reflects the state: a stop glyph while recording,
-        # a check mark once the recording has been stopped/processed.
-        c = self._ov_stop
-        if c is None:
-            return
-        c.delete("all")
-        if self.dictation.state is State.RECORDING:
-            col = theme.ACCENT_HOVER if hover else theme.ACCENT
-            glyph, gx, gy, gfont = "■", 20, 20, ("Segoe UI", 13)
-        else:
-            col = theme.SUCCESS
-            glyph, gx, gy, gfont = "✓", 21, 19, ("Segoe UI", 16, "bold")
-        self._ov_stop_photo = aa_image(40, 40, theme.CARD,
-                                       lambda d, k, col=col: d.ellipse([3 * k, 3 * k, 37 * k, 37 * k], fill=col))
-        c.create_image(0, 0, anchor="nw", image=self._ov_stop_photo)
-        c.create_text(gx, gy, text=glyph, fill=theme.ON_ACCENT, font=gfont)
-
-    def _ov_drag_start(self, e) -> None:
-        self._ov_drag = (e.x_root, e.y_root, self.overlay.winfo_x(), self.overlay.winfo_y())
-
-    def _ov_drag_move(self, e) -> None:
-        if not hasattr(self, "_ov_drag"):
-            return
-        sx, sy, ox, oy = self._ov_drag
-        self.overlay.geometry(f"+{ox + e.x_root - sx}+{oy + e.y_root - sy}")
+            self.overlay = Overlay(self.root, self._overlay_stop)
+        self.overlay.show(state, self._live_state_label(state), self.dictation.message,
+                          loading=self._waiting_for_model(state))
 
     def _overlay_stop(self) -> None:
-        # Only the recording state is stoppable; after that the button is a
-        # non-interactive "done" check.
+        # The button is only there while recording, but a click can be late.
         if self.dictation.state is State.RECORDING:
             self.dictation.stop_and_process()
 
@@ -890,7 +737,6 @@ class WinDictooGUI:
             if self.overlay is not None:
                 self.overlay.destroy()
                 self.overlay = None
-                self._ov_eq = None
             for w in list(self.root.winfo_children()):
                 try:
                     w.destroy()
@@ -1530,12 +1376,8 @@ class WinDictooGUI:
             pass
         # The overlay is what somebody dictating into another window actually
         # looks at, so the figure has to reach it as well.
-        ov_msg = getattr(self, "_ov_msg", None)
-        if self._alive(ov_msg):
-            try:
-                ov_msg.configure(text=text)
-            except tk.TclError:
-                pass
+        if self.overlay is not None:
+            self.overlay.set_message(text)
 
     def _hide_model_bar(self) -> None:
         bar = getattr(self, "model_bar", None)

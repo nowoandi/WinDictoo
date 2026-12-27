@@ -1066,6 +1066,16 @@ STRINGS: dict[str, dict[str, str]] = {
         "tr": "Parakeet v3 · ~639 MB · hızlı, 25 Avrupa dili",
         "hy": "Parakeet v3 · ~639 ՄԲ · արագ, 25 եվրոպական լեզու",
     },
+    "ob.model_multi": {
+        "ru": "GigaAM Multilingual v2 · ~805 МБ · русский, немецкий, английский и ещё 18 языков",
+        "en": "GigaAM Multilingual v2 · ~805 MB · Russian, German, English and 18 more",
+        "de": "GigaAM Multilingual v2 · ~805 MB · Russisch, Deutsch, Englisch und 18 weitere",
+        "fr": "GigaAM Multilingual v2 · ~805 Mo · russe, allemand, anglais et 18 autres",
+        "es": "GigaAM Multilingual v2 · ~805 MB · ruso, alemán, inglés y 18 más",
+        "zh": "GigaAM Multilingual v2 · 约805MB · 俄语、德语、英语等 21 种语言",
+        "tr": "GigaAM Multilingual v2 · ~805 MB · Rusça, Almanca, İngilizce ve 18 dil daha",
+        "hy": "GigaAM Multilingual v2 · ~805 ՄԲ · հայերեն, ռուսերեն, գերմաներեն և ևս 18 լեզու",
+    },
     "ob.model_tiny": {
         "ru": "tiny · ~75 МБ · быстрее всего", "en": "tiny · ~75 MB · fastest", "de": "tiny · ~75 MB · am schnellsten",
         "fr": "tiny · ~75 Mo · le plus rapide", "es": "tiny · ~75 MB · el más rápido", "zh": "tiny · 约75MB · 最快",

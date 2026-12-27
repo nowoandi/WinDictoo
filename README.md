@@ -70,11 +70,10 @@ The only later download is the recognition model on first run — from
 - **Speak the next phrase right away.** Recording does not wait for the last
   dictation to be recognised and typed: texts queue up and go in in order. Esc
   drops only the dictation you are speaking at that moment.
-- **A long dictation is recognised while you speak** (GigaAM and Parakeet):
-  when the key comes up only the last piece is left. A piece is cut off at a
-  pause, after 15 seconds at the earliest, and the seconds around the cut are
-  heard once more in one go, so that stopping to think does not become a full
-  stop.
+- **A long dictation is recognised while you speak**: when the key comes up
+  only the last piece is left. A piece is cut off at a pause, after 8 seconds
+  at the earliest (20 for Whisper), and recognised together with the end of
+  the one before, so that stopping to think does not become a full stop.
 - **Local recognition**, CPU-only with int8 quantization:
   [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
   (CTranslate2) for the Whisper sizes,
@@ -234,23 +233,33 @@ mixes them into one list.
 |---|---|---|---|
 | **GigaAM v4** | ~243 MB | Russian, English | ~35× real time |
 | **GigaAM v3** | ~216 MB | Russian only | ~20× real time |
-| **Parakeet v3** | ~639 MB | 25 European (incl. ru, en, de, fr, es) | ~15× real time |
+| **GigaAM Multilingual v2** | ~805 MB | 21: ru, de, en, fr, es, hy and more | ~24× real time |
+| **Parakeet v3** | ~639 MB | 25 European (incl. ru, en, de, fr, es) | ~22× real time |
 | Whisper `tiny` | ~75 MB | 99 | fastest of the Whispers, rough |
 | Whisper `base` | ~145 MB | 99 | fast |
 | Whisper `small` | ~485 MB | 99 | ~3× real time, balanced |
 | Whisper `medium` | ~1.5 GB | 99 | slower, more accurate |
+| Whisper `large-v3-turbo` | ~1.6 GB | 99 | close to `large-v3`; about 5 s a phrase on CPU |
 | Whisper `large-v3` | ~3 GB | 99 | most accurate, heavy on CPU |
 
 Speeds measured on a warm cache, CPU only, 4 threads, against the same
 3.2-second Russian phrase; all three of GigaAM v3, Parakeet and Whisper
 `small` transcribed it correctly. GigaAM v4 was measured on a 52-second
-passage.
+passage, GigaAM Multilingual and Parakeet on a 5-second phrase (27.12.2026),
+and Whisper `large-v3-turbo` on the same phrase but with 8 threads.
+
+**GigaAM Multilingual v2** (December 2026) is one model for people who dictate
+now in Russian, now in German or English: there is nothing to switch, it
+detects the language itself. On our synthesized clips it got 0 of 104 Russian,
+1 of 91 German and 1 of 67 English words wrong. Better not to change the
+language within one dictation. For Russian alone, GigaAM v4 is faster and a
+third of the size.
 
 **GigaAM v4** (November 2026) is the newest model from the GigaAM authors;
 by their measurements it is 35% more accurate than v3 on Russian, and it
 also understands English. Checked here against v3 on the same synthesized
 clips, it was never worse, and on English it was correct where v3 produced
-"Latest Bild Report Befor the Meading". onnx-asr cannot load it yet, so it
+"Latest Bild Report Befor the Meading". It
 runs on onnxruntime directly, from a third party's
 [ONNX export](https://huggingface.co/ai-babai/gigaam-v4-onnx). Because that
 export is not the authors' own, WinDictoo stays on the exact revision that
@@ -265,7 +274,7 @@ selected. If you dictate in Russian, GigaAM is the best choice here — it is
 less than half the size of Whisper `small` and several times faster.
 
 Whisper remains the only option for the languages the others don't cover
-(Chinese, Turkish, Armenian, and 70-odd more), and the only one where you can
+(Chinese, Turkish, and dozens more), and the only one where you can
 force a specific language.
 
 ### Model updates

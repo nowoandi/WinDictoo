@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from . import engine, i18n, insert, refine
+from . import i18n, insert, refine
 from .audio import EmptyRecording, NoInputDevice, Recorder
 from .config import Config
 from .live import LiveRecognition
@@ -201,10 +201,6 @@ class Dictation:
             self._reset_later()
 
     def _recognise_live(self) -> LiveRecognition | None:
-        # Whisper stays out of it: it can guess the language anew for every
-        # piece, and how well it does on pieces has not been tried.
-        if self.transcriber.spec.engine == engine.WHISPER:
-            return None
         try:
             return LiveRecognition(self.transcriber, *self.recorder.live_blocks())
         except Exception:  # noqa: BLE001 - the recording itself is running

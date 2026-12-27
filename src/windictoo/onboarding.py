@@ -26,6 +26,7 @@ def _models(lang: str) -> list[tuple[str, str]]:
     shortlist = [
         (i18n.t("ob.model_gigaam"), "gigaam-v4"),
         (i18n.t("ob.model_parakeet"), "parakeet-v3"),
+        (i18n.t("ob.model_multi"), "gigaam-multi-v2"),
         (i18n.t("ob.model_small"), "small"),
         (i18n.t("ob.model_base"), "base"),
         (i18n.t("ob.model_medium"), "medium"),

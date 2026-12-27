@@ -4,9 +4,10 @@ Two backends sit behind one interface:
 
 * **faster-whisper** (CTranslate2) — the original engine. 99 languages, and
   the only one that lets the user *pick* the spoken language.
-* **onnx-asr** (onnxruntime) — GigaAM v3 for Russian and Parakeet TDT v3 for
-  25 European languages. Both are markedly faster on CPU than Whisper at
-  comparable or better accuracy, and both already emit punctuation and
+* **onnx-asr** (onnxruntime) — GigaAM v3 for Russian, GigaAM Multilingual v2
+  for 21 languages and Parakeet TDT v3 for 25 European ones. All are markedly
+  faster on CPU than Whisper at
+  comparable or better accuracy, and all already emit punctuation and
   capitalisation, which is what makes them usable for dictation at all
   (the plain `gigaam-v3-rnnt` variant returns bare lowercase words — the
   `e2e` variants are the ones with punctuation, hence the ids below).
@@ -15,14 +16,15 @@ onnxruntime is already a faster-whisper dependency — it runs Silero VAD —
 so the second backend costs the packaged build essentially nothing.
 
 A third, **plain CTC over onnxruntime**, runs GigaAM v4 (27.11.2026): onnx-asr
-0.12 cannot load its new architecture yet, and the official weights are
-PyTorch only. The ONNX export used here is a third party's, so it is pinned to
+could not load it when it came out, and the official weights are PyTorch only.
+onnx-asr 0.13 can, from an export of its own; that would be a second download
+of the same model. The ONNX export used here is a third party's, so it is pinned to
 the revision whose files were checked (see ModelSpec.revision) — what runs on
 a user's machine changes only when a WinDictoo release moves the pin.
 
 None of the onnx models takes a language argument: GigaAM v3 is Russian-only,
-GigaAM v4 handles Russian and English, and Parakeet detects the language
-itself. `ModelSpec.honors_language` records that, so the interface can grey
+GigaAM v4 handles Russian and English, and Parakeet and GigaAM Multilingual
+detect the language themselves. `ModelSpec.honors_language` records that, so the interface can grey
 out the picker instead of silently ignoring what the user chose.
 """
 
@@ -51,6 +53,13 @@ CTC = "onnx-ctc"
 _PARAKEET_LANGS = (
     "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu",
     "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+)
+
+
+# What GigaAM Multilingual v2 was trained on, by its model card.
+_GIGAAM_MULTI_LANGS = (
+    "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro",
+    "tk", "az", "tg", "de", "it", "nl", "pl", "pt", "tt",
 )
 
 
@@ -119,6 +128,12 @@ MODELS: tuple[ModelSpec, ...] = (
               "Systran/faster-whisper-medium", None, True),
     ModelSpec("large-v3", WHISPER, "large-v3", "Whisper large-v3", 3000,
               "Systran/faster-whisper-large-v3", None, True),
+    # 27.12.2026: as accurate as large-v3 is expected to be on our Russian and
+    # German clips (0 of 104 and 1 of 91 words wrong), at half the size. Still
+    # 5 s for a short phrase on a fast processor, so it is there for the
+    # languages nothing faster covers, Turkish and Chinese among them.
+    ModelSpec("large-v3-turbo", WHISPER, "large-v3-turbo", "Whisper large-v3-turbo", 1620,
+              "mobiuslabsgmbh/faster-whisper-large-v3-turbo", None, True),
     # Checked on 28.11.2026 against GigaAM v3 on the same synthesized clips
     # (Russian with numbers, a 52-second passage, English): never worse, and
     # English went from "Latest Bild Report Befor the Meading" to correct. The
@@ -130,6 +145,15 @@ MODELS: tuple[ModelSpec, ...] = (
         revision="b383b237364db47ff2e0682cde51be5396c97b7b",
         files=("ctc-e2e/preprocessor.onnx", "ctc-e2e/model.int8.onnx",
                "ctc-e2e/tokens.txt"),
+    ),
+    # Russian, German and English from one model without switching. Checked on
+    # 27.12.2026 on synthesized clips: 0 of 104 Russian, 1 of 91 German and 1
+    # of 67 English words wrong, 0.2 s for a 5-second phrase on four threads.
+    # Within one dictation it stays with the language it began in.
+    ModelSpec(
+        "gigaam-multi-v2", ONNX, "gigaam-multilingual-v2-e2e-rnnt", "GigaAM Multilingual v2", 805,
+        "istupakov/gigaam-multilingual-v2-onnx", _GIGAAM_MULTI_LANGS, False, quantization="int8",
+        revision="39b9977f675ece233cb98c6a6aad03262bc47165",
     ),
     ModelSpec(
         "gigaam-v3-ru", ONNX, "gigaam-v3-e2e-rnnt", "GigaAM v3", 216,
@@ -265,8 +289,10 @@ class Engine(Protocol):
     def load(self) -> None:
         """Fetch and initialise the model. Slow; safe to call repeatedly."""
 
-    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
-        """Return (raw text, detected language or None) for 16 kHz mono float32."""
+    def transcribe(self, audio: np.ndarray,
+                   language: str | None = None) -> tuple[str, str | None]:
+        """Return (raw text, detected language or None) for 16 kHz mono float32.
+        `language` spares a model that would have to detect it."""
 
 
 class FasterWhisperEngine:
@@ -309,9 +335,11 @@ class FasterWhisperEngine:
             self._impl = build(local_only=False)
         log.info("model loaded")
 
-    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
+    def transcribe(self, audio: np.ndarray,
+                   language: str | None = None) -> tuple[str, str | None]:
         self.load()
-        language = None if self.cfg.language == "auto" else self.cfg.language
+        if self.cfg.language != "auto":
+            language = self.cfg.language
         segments, info = self._impl.transcribe(
             audio,
             language=language,
@@ -357,14 +385,16 @@ class OnnxAsrEngine:
         self._impl = onnx_asr.load_model(
             self.model.backend,
             quantization=self.model.quantization,
+            revision=self.model.revision,
             sess_options=opts,
         )
         log.info("model loaded")
 
-    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
+    def transcribe(self, audio: np.ndarray,
+                   language: str | None = None) -> tuple[str, str | None]:
         self.load()
-        # No language argument: onnx-asr only accepts one for Whisper and
-        # Canary models, and neither of ours is either (see module docstring).
+        # No language argument: GigaAM Multilingual takes one, but heard the
+        # same words whatever it was told; the others have no use for it.
         text = self._impl.recognize(audio, sample_rate=SAMPLE_RATE)
         return text, self.model.fixed_language
 
@@ -480,7 +510,8 @@ class OnnxCtcEngine:
             None, {"features": features, "feature_lengths": lengths}, self._run_options)
         return ctc_greedy(log_probs[0], int(encoded[0]), self._blank, self._tokens).strip()
 
-    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
+    def transcribe(self, audio: np.ndarray,
+                   language: str | None = None) -> tuple[str, str | None]:
         self.load()
         # The export rejects nothing shorter, but 20 ms is its stated floor and
         # a stray tap of the hotkey records less than that.

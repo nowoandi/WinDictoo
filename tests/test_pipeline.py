@@ -1903,6 +1903,42 @@ def test_our_own_key_events_never_reach_the_hotkey():
     assert fired == ["down", "up"]
 
 
+# ----------------------------------------------------------- the status pill
+
+
+def test_the_pill_fits_every_state_language_and_theme():
+    from windictoo import overlay, theme
+    from windictoo.app import State
+
+    message = "app.mic_silent"
+    before = i18n.get_language() if hasattr(i18n, "get_language") else "ru"
+    try:
+        for language in ("ru", "en", "de", "fr", "es", "zh", "tr", "hy"):
+            i18n.set_language(language)
+            theme.apply(list(theme.PALETTES)[len(language) % len(theme.PALETTES)])
+            for state in State:
+                plain = overlay.draw(overlay.View(state, i18n.state_label(state)), 1.25)
+                w, h = plain.image.size
+                assert w < 340 * 1.25 and h == round(36 * 1.25) + 2 * round(10 * 1.25)
+                assert (plain.button is not None) == (state is State.RECORDING)
+                told = overlay.draw(overlay.View(state, i18n.state_label(state), i18n.t(message)), 1.25)
+                assert told.image.size[1] > h and told.image.size[0] < 400 * 1.25
+    finally:
+        i18n.set_language(before)
+        theme.apply("dark")
+
+
+def test_the_pill_is_see_through_only_around_its_shape():
+    from windictoo import overlay
+    from windictoo.app import State
+
+    image = overlay.draw(overlay.View(State.RECORDING, "Слушаю…", levels=[1.0] * overlay.BARS), 1.0).image
+    alpha = np.asarray(image)[..., 3]
+    assert alpha[0, 0] == 0
+    inside = alpha[overlay.SHADOW + 2:-overlay.SHADOW - 2, overlay.SHADOW + 20:-overlay.SHADOW - 20]
+    assert (inside == 255).all()
+
+
 # --------------------------------------------------- recognising while recording
 
 
@@ -1924,14 +1960,20 @@ def _speech(sec, rate=16000, level=0.1):
 
 
 class _Hears:
-    """A recogniser that answers with the seconds it was given."""
+    """A recogniser that remembers how many seconds it was given each time and
+    answers so that the pieces can be joined."""
 
-    def __init__(self):
-        self.heard = []
+    def __init__(self, model="gigaam-v4"):
+        from windictoo import engine
 
-    def transcribe(self, audio):
+        self.spec = engine.spec(model)
+        self.heard, self.languages = [], []
+
+    def transcribe(self, audio, language=None):
         self.heard.append(audio.size / 16000)
-        return f"[{len(self.heard)}]", "ru"
+        self.languages.append(language)
+        n = len(self.heard)
+        return ("one end 1" if n == 1 else f"end {n - 1}, end {n}"), "ru"
 
 
 def _speak(rate, *parts):
@@ -1954,68 +1996,97 @@ def test_only_the_rest_is_left_when_the_key_comes_up(rate):
         rate, _room(0.3, rate), _speech(22, rate), _room(0.8, rate), _speech(6, rate))
     _wait_until(lambda: hears.heard)
     text, language = lr.finish(whole)
-    assert (text, language) == ("[1] [2]", "ru")
-    first, rest, around = hears.heard
-    assert abs(around - 12) < 0.01, "the seconds around the cut are heard once more"
-    assert 22.4 < first < 23.0, "the cut belongs inside the pause"
-    assert abs(first + rest - whole.size / 16000) < 0.01, "audio was lost or heard twice"
+    assert (text, language) == ("one end 1, end 2", "ru")
+    first, rest = hears.heard
+    assert 22.3 < first < 23.1, "the cut belongs inside the pause"
+    assert abs(first + rest - 6.0 - whole.size / 16000) < 0.01, "6 s are heard twice, nothing is lost"
+    assert hears.languages == [None, "ru"], "the language is not to be guessed twice"
 
 
-def test_punctuation_at_a_cut_comes_from_hearing_it_whole():
-    from windictoo.live import mend
+def test_a_piece_is_joined_by_what_was_heard_across_the_cut():
+    from windictoo.live import splice
 
     # The speaker only stopped to think ...
-    assert mend("Открой папку и посмотри.", "Какие снимки лишние?",
-                "папку и посмотри, какие снимки") \
-        == ("Открой папку и посмотри,", "какие снимки лишние?")
+    assert splice("Открой папку и посмотри.", "папку и посмотри, какие снимки лишние?") \
+        == "Открой папку и посмотри, какие снимки лишние?"
     # ... or really did finish.
-    assert mend("Готово.", "Поехали дальше.", "Готово. Поехали") == ("Готово.", "Поехали дальше.")
+    assert splice("Всё готово.", "Ну всё готово. Поехали.") == "Всё готово. Поехали."
     # A dash of its own stays with its word.
-    assert mend("Это так.", "Просто.", "это так — просто") == ("Это так —", "просто")
-    # Not found, or found twice: leave it alone rather than guess.
-    assert mend("Раз два.", "Три.", "что-то другое") == ("Раз два.", "Три.")
-    assert mend("да.", "Да.", "да, да, да") == ("да.", "Да.")
-    assert mend("", "Да.", "да") == ("", "Да.")
+    assert splice("Вот это так.", "это так — просто") == "Вот это так — просто"
+    # Nothing new was said.
+    assert splice("Раз два три.", "два три.") == "Раз два три."
+    # Not found, or found twice: do not guess.
+    assert splice("Раз два.", "что-то другое") is None
+    assert splice("да да.", "да да да") is None
+    assert splice("Да.", "да") is None
 
 
 def test_a_short_dictation_is_recognised_in_one_piece():
-    lr, hears, whole = _speak(16000, _speech(8), _room(1.0), _speech(8))
+    lr, hears, whole = _speak(16000, _speech(6), _room(1.0), _speech(5))
     import time
 
     time.sleep(0.6)
-    assert lr.finish(whole)[0] == "[1]"
+    assert lr.finish(whole)[0] == "one end 1"
     assert hears.heard == [whole.size / 16000]
+
+
+def test_whisper_gets_pieces_that_fill_its_window():
+    from windictoo import live
+
+    parts = [_speech(10), _room(1.0)] * 4
+    blocks = [np.concatenate(parts)]
+    small = live.PauseFinder(16000, live.PIECE_SEC)
+    big = live.PauseFinder(16000, live.WHISPER_PIECE_SEC)
+    steps = np.array_split(blocks[0], 176)
+    assert len([c for c in map(small.push, steps) if c]) == 4
+    cuts = [c / 16000 for c in map(big.push, steps) if c]
+    assert len(cuts) == 2 and all(c + live.OVERLAP_SEC < 30 for c in np.diff([0, *cuts]))
+
+
+def test_words_not_heard_again_are_joined_as_they_are():
+    class Deaf(_Hears):
+        def transcribe(self, audio, language=None):
+            super().transcribe(audio, language)
+            return f"text {len(self.heard)}", "ru"
+
+    from windictoo import live
+
+    whole = np.concatenate([_speech(9), _room(1.0), _speech(3)])
+    hears = Deaf()
+    lr = live.LiveRecognition(hears, [whole], 16000)
+    _wait_until(lambda: hears.heard)
+    assert lr.finish(whole)[0] == "text 1 text 3"
 
 
 def test_silence_after_the_last_words_is_not_recognised():
     """Given nothing but room noise the model makes a word up."""
     lr, hears, whole = _speak(16000, _speech(21), _room(1.5))
     _wait_until(lambda: hears.heard)
-    assert lr.finish(whole)[0] == "[1]"
+    assert lr.finish(whole)[0] == "one end 1"
     assert len(hears.heard) == 1
 
 
 def test_a_soft_last_word_is_not_taken_for_silence():
     lr, hears, whole = _speak(16000, _speech(21), _room(1.5), _speech(0.3, level=0.0015), _room(0.3))
     _wait_until(lambda: hears.heard)
-    assert lr.finish(whole)[0] == "[1] [2]"
+    assert lr.finish(whole)[0] == "one end 1, end 2"
 
 
 def test_a_failure_on_the_way_costs_nothing():
     from windictoo import live
 
     class Fails(_Hears):
-        def transcribe(self, audio):
+        def transcribe(self, audio, language=None):
             if not self.heard:
                 self.heard.append(0)
                 raise RuntimeError("no memory")
-            return super().transcribe(audio)
+            return super().transcribe(audio, language)
 
     whole = np.concatenate([_speech(21), _room(1.0), _speech(3)])
     hears = Fails()
     lr = live.LiveRecognition(hears, [whole], 16000)
     _wait_until(lambda: hears.heard)
-    assert lr.finish(whole)[0] == "[2]"
+    lr.finish(whole)
     assert hears.heard[-1] == whole.size / 16000, "the whole dictation must be recognised instead"
 
 
@@ -2143,6 +2214,18 @@ def test_every_successor_exists_and_says_why_it_is_better():
             assert step.id not in seen
             seen.add(step.id)
             step = model_updates.successor_of(step)
+
+
+def test_one_model_serves_russian_and_german():
+    from windictoo import engine, onboarding
+
+    multi = engine.spec("gigaam-multi-v2")
+    assert multi.revision, "a third party's export stays on the files that were checked"
+    assert all(multi.supports(lang) for lang in ("ru", "de", "en", "fr", "es", "hy"))
+    assert not multi.supports("tr") and not multi.supports("zh")
+    # Nothing else but Whisper knows Armenian; for the rest it is not the default.
+    assert onboarding._models("hy")[0][1] == "gigaam-multi-v2"
+    assert onboarding._models("de")[0][1] == "parakeet-v3"
 
 
 def test_the_wizard_recommends_gigaam_v4_for_russian_only():

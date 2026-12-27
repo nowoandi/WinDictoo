@@ -15,8 +15,9 @@ Two things follow from cutting only at pauses and only after PIECE_SEC:
 The price is that the model hears each piece without its neighbours and may
 end a sentence where the speaker only stopped to think ("посмотри. Какие" for
 "посмотри, какие"): at one cut in seven, on texts read with such pauses. Hex
-is known for those stray full stops. So the few seconds around every cut are
-recognised once more in one go, and the punctuation there is taken from that.
+is known for those stray full stops. So every piece is recognised together
+with the last seconds of the one before, and what was heard across the cut
+decides how the two are joined.
 """
 
 from __future__ import annotations
@@ -27,23 +28,28 @@ import threading
 
 import numpy as np
 
+from . import engine
 from .audio import SAMPLE_RATE, _resample
 
 log = logging.getLogger(__name__)
 
-# The shortest piece worth cutting off, and how long the speaker has to be
-# quiet for the cut. From 8 to 30 s the result was equally good; 15 s leaves
-# about 0.3 s to wait for, which is what a dictation that long takes anyway.
-PIECE_SEC = 15.0
-PAUSE_SEC = 0.5
+# The shortest piece worth cutting off. 6 to 30 s gave equally good texts, and
+# the shorter the pieces, the less is left at the end. Whisper is the
+# exception: it always works through a window of 30 s, however little is in
+# it, so its pieces are made to fill one together with the overlap.
+PIECE_SEC = 8.0
+WHISPER_PIECE_SEC = 20.0
+# How long the speaker has to be quiet for a cut. Andrey speaks for half a
+# minute without a pause of 0.5 s (27.12.2026).
+PAUSE_SEC = 0.3
 # Speech is a frame this far above the quietest level heard lately.
 SPEECH_DB = 12.0
 # The remainder after the last cut is skipped only when it never even came
 # near speech: a model given pure silence invents a word, but a softly spoken
 # last word must not be lost.
 SILENCE_DB = 6.0
-# How much is heard again on either side of a cut.
-JOIN_SEC = 6.0
+# How much of the piece before a cut is heard again with the piece after it.
+OVERLAP_SEC = 6.0
 _FRAMES_PER_SEC = 50
 _FLOOR_RISE_DB = 0.06  # per frame, 3 dB a second
 _POLL_SEC = 0.25
@@ -52,14 +58,16 @@ _POLL_SEC = 0.25
 class PauseFinder:
     """Finds places to cut in audio that is still arriving."""
 
-    def __init__(self, rate: int) -> None:
+    def __init__(self, rate: int, piece_sec: float) -> None:
         self._frame = rate // _FRAMES_PER_SEC
+        self._piece = piece_sec * rate
         self._rest = np.zeros(0, dtype=np.float32)
         self.floor: float | None = None  # the room without speech, in dB
         self._pos = 0
         self._cut = 0
         self._quiet = 0
         self._heard = False
+        self.longest_quiet = 0  # frames; tells from the log why nothing was cut
 
     def push(self, audio: np.ndarray) -> int | None:
         """Take the next stretch of audio; return where to cut, if anywhere,
@@ -85,8 +93,9 @@ class PauseFinder:
             self._quiet = 0
             return None
         self._quiet += 1
-        rate = self._frame * _FRAMES_PER_SEC
-        if (not self._heard or self._pos - self._cut < PIECE_SEC * rate
+        if self._heard:
+            self.longest_quiet = max(self.longest_quiet, self._quiet)
+        if (not self._heard or self._pos - self._cut < self._piece
                 or self._quiet < PAUSE_SEC * _FRAMES_PER_SEC):
             return None
         # The middle of the quiet so far, so both sides keep some silence.
@@ -120,20 +129,19 @@ def _bare(word: str) -> str:
     return re.sub(r"\W", "", word).lower()
 
 
-def mend(before: str, after: str, across: str) -> tuple[str, str]:
-    """Correct how `before` ends and `after` begins by `across`, the text of
-    the seconds around the cut between them. Only the punctuation and the
-    capital letter can change, and only if both words are found there."""
-    left, right, heard = _words(before), _words(after), _words(across)
-    if not left or not right:
-        return before, after
-    here = _bare(left[-1]), _bare(right[0])
-    found = [i for i in range(len(heard) - 1)
-             if (_bare(heard[i]), _bare(heard[i + 1])) == here]
+def splice(text: str, heard: str) -> str | None:
+    """Continue `text` with `heard`, which starts a few seconds before `text`
+    ends. The last two words of `text` have to be found in it, once: up to
+    there `text` is kept, from the last word on `heard` is right about the
+    punctuation. None if they are not."""
+    words, more = _words(text), _words(heard)
+    if len(words) < 2:
+        return None
+    last = [_bare(w) for w in words[-2:]]
+    found = [i for i in range(1, len(more)) if [_bare(w) for w in more[i - 1:i + 1]] == last]
     if len(found) != 1:
-        return before, after
-    left[-1], right[0] = heard[found[0]], heard[found[0] + 1]
-    return " ".join(left), " ".join(right)
+        return None
+    return " ".join(words[:-1] + more[found[0]:])
 
 
 class LiveRecognition:
@@ -147,13 +155,14 @@ class LiveRecognition:
         self.transcriber = transcriber
         self._blocks = blocks
         self._rate = rate
-        self._finder = PauseFinder(rate)
+        whisper = transcriber.spec.engine == engine.WHISPER
+        self._finder = PauseFinder(rate, WHISPER_PIECE_SEC if whisper else PIECE_SEC)
         self._taken = 0
         self._pending = np.zeros(0, dtype=np.float32)  # audio since the last cut
         self._before = self._pending  # the last seconds before it
         self._cut = 0
-        self._texts: list[str] = []
-        self._across: list[str] = []  # the text around each cut, see mend()
+        self._text = ""  # of everything before the cut
+        self._pieces = 0
         self._language: str | None = None
         self._failed = False
         self._over = threading.Event()
@@ -175,20 +184,29 @@ class LiveRecognition:
         self._taken += len(fresh)
         audio = np.concatenate(fresh)
         self._pending = np.concatenate([self._pending, audio])
-        join = int(JOIN_SEC * self._rate)
-        if len(self._across) < len(self._texts) and self._pending.size >= join:
-            self._across.append(self._recognise(
-                np.concatenate([self._before, self._pending[:join]])))
         cut = self._finder.push(audio)
         if cut is not None:
             piece = self._pending[:cut - self._cut]
-            self._pending, self._before = self._pending[piece.size:], piece[-join:]
-            self._texts.append(self._recognise(piece))
+            self._pending = self._pending[piece.size:]
+            self._text = self._continued(self._before, piece, self._rate)
+            self._before = piece[-int(OVERLAP_SEC * self._rate):]
             self._cut = cut
+            self._pieces += 1
 
-    def _recognise(self, audio: np.ndarray, rate: int | None = None) -> str:
+    def _continued(self, before: np.ndarray, piece: np.ndarray, rate: int) -> str:
+        """The text so far, continued by that of `piece`."""
+        if self._text:
+            heard = self._recognise(np.concatenate([before, piece]), rate)
+            joined = splice(self._text, heard)
+            if joined is not None:
+                return joined
+            log.info("the words before a cut were not heard again; joining as it is")
+        return f"{self._text} {self._recognise(piece, rate)}".strip()
+
+    def _recognise(self, audio: np.ndarray, rate: int) -> str:
+        # The language found in the first piece holds for the rest.
         text, language = self.transcriber.transcribe(
-            _resample(audio, rate or self._rate, SAMPLE_RATE))
+            _resample(audio, rate, SAMPLE_RATE), self._language)
         self._language = self._language or language
         return text
 
@@ -199,19 +217,17 @@ class LiveRecognition:
         """`audio` is the complete recording at 16 kHz; returns its text."""
         self._over.set()
         self._thread.join()
-        if self._failed or not self._texts:
+        if self._failed or not self._pieces:
+            if audio.size > PIECE_SEC * SAMPLE_RATE:
+                log.info("nothing was recognised while recording; the longest pause was %.2fs",
+                         self._finder.longest_quiet / _FRAMES_PER_SEC)
             return self.transcriber.transcribe(audio)
         cut = round(self._cut * SAMPLE_RATE / self._rate)
+        before = audio[max(0, cut - int(OVERLAP_SEC * SAMPLE_RATE)):cut]
         rest = audio[cut:]
-        texts, across = list(self._texts), list(self._across)
         levels = _levels(rest, SAMPLE_RATE // _FRAMES_PER_SEC)
         if levels.size and levels.max() - self._finder.floor > SILENCE_DB:
-            texts.append(self._recognise(rest, SAMPLE_RATE))
-            if len(across) < len(self._texts):
-                join = int(JOIN_SEC * SAMPLE_RATE)
-                across.append(self._recognise(audio[max(0, cut - join):cut + join], SAMPLE_RATE))
-        for i, heard in enumerate(across[:len(texts) - 1]):
-            texts[i], texts[i + 1] = mend(texts[i], texts[i + 1], heard)
+            self._text = self._continued(before, rest, SAMPLE_RATE)
         log.info("%d piece(s) were recognised while recording, %.1fs were left",
-                 len(self._texts), rest.size / SAMPLE_RATE)
-        return " ".join(t for t in texts if t), self._language
+                 self._pieces, rest.size / SAMPLE_RATE)
+        return self._text, self._language

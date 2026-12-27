@@ -112,11 +112,13 @@ class Transcriber:
             done = engine.bytes_on_disk(self.spec) / 1_000_000
             self.progress = (min(done, total), total)
 
-    def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
-        """Return (text, detected_language)."""
+    def transcribe(self, audio: np.ndarray,
+                   language: str | None = None) -> tuple[str, str | None]:
+        """Return (text, detected_language). `language` is what an earlier
+        piece of the same dictation was found to be in, if there was one."""
         with self._pass:
             self.load()
-            raw, detected = self._engine.transcribe(audio)
+            raw, detected = self._engine.transcribe(audio, language)
         text = normalize_whitespace(strip_artifacts(raw))
         log.info("transcribed %d chars (lang=%s)", len(text), detected)
         self._schedule_unload()
