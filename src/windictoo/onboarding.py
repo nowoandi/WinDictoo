@@ -11,7 +11,7 @@ from . import engine, i18n, theme
 from .app import Dictation, State
 from .audio import Recorder, input_devices
 from .config import Config
-from .hotkey import describe
+from .hotkey import SINGLE_KEY, describe
 from .widgets import Equalizer
 
 STEPS = ["welcome", "microphone", "model", "hotkey", "test", "done"]
@@ -56,6 +56,7 @@ class Onboarding:
         # Pending after()-callback of the dictation-test watcher, so leaving
         # the step can cancel it (otherwise it fires on destroyed widgets).
         self._watch_id: str | None = None
+        self._testing = False  # the running dictation was started by this step
 
         self.win = ctk.CTkToplevel(parent)
         self.win.title(i18n.t("ob.window_title"))
@@ -273,8 +274,8 @@ class Onboarding:
             except Exception:  # noqa: BLE001
                 pass
             self._watch_id = None
-        if self.dictation.sink is not None:
-            self.dictation.sink = None
+        if self._testing:
+            self._testing = False
             if self.dictation.state is State.RECORDING:
                 self.dictation.cancel()
 
@@ -303,13 +304,14 @@ class Onboarding:
     def _capture_hotkey(self) -> None:
         self._hk_btn.configure(text=i18n.t("common.press_keys"))
         mods: list[str] = []
-        from .gui import _MOD_KEYSYMS, WinDictooGUI
+        from .gui import _MOD_KEYSYMS, SINGLE_KEYSYM, WinDictooGUI
 
         if self.stop_hotkey is not None:
             self.stop_hotkey()
 
         def finish(spec: list[str] | None) -> None:
             self.win.unbind("<KeyPress>", bid)
+            self.win.unbind("<KeyRelease>", bid_up)
             if spec is None:
                 self.apply_hotkey(self.cfg.hotkey)
                 self._hk_btn.configure(text=describe(self.cfg.hotkey))
@@ -339,24 +341,29 @@ class Onboarding:
             finish(mods + [main])
             return "break"
 
+        def on_release(event) -> None:
+            if event.keysym == SINGLE_KEYSYM and mods == ["ctrl"]:
+                finish([SINGLE_KEY])
+
         bid = self.win.bind("<KeyPress>", on_press)
+        bid_up = self.win.bind("<KeyRelease>", on_release)
         self.win.focus_force()
 
     def _toggle_test(self) -> None:
         if self.dictation.state is State.RECORDING:
             self.dictation.stop_and_process()
             return
-        if self.dictation.state is not State.IDLE:
+        if self.dictation.busy:
             return
         self._test_box.delete("1.0", "end")
 
         def sink(text: str) -> None:
+            self._testing = False
             self.win.after(0, lambda: (self._test_box.delete("1.0", "end"),
                                        self._test_box.insert("1.0", text or i18n.t("main.result_empty"))))
-            self.dictation.sink = None
 
-        self.dictation.sink = sink
-        self.dictation.start()
+        self._testing = True
+        self.dictation.start(sink=sink)
         self._test_btn.configure(text=i18n.t("ob.mic_btn_stop"))
         self._watch_test()
 

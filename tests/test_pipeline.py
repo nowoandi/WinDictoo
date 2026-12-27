@@ -1160,6 +1160,37 @@ def test_type_unicode_paces_long_text(typing_sandbox):
     assert len(_type_and_read(root, entry, long_text)) == len(long_text)
 
 
+def test_type_unicode_while_the_next_dictation_is_held(typing_sandbox):
+    """The hotkey for the next dictation may already be down when the last
+    text goes in. Typed with Ctrl held, every letter would be a shortcut."""
+    import ctypes
+    import time
+
+    from windictoo import insert
+
+    def ctrl(up):
+        event = insert._key(0xA2, up=up)
+        event.ki.dwExtraInfo = 0  # as if from the keyboard
+        ctypes.windll.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
+
+    fired = []
+    hk = hotkey.HotkeyListener(["ctrl", "f9"], on_press=lambda: fired.append("down"),
+                               on_release=lambda: fired.append("up"), on_cancel=lambda: None)
+    root, entry = typing_sandbox
+    if not _own_the_foreground(root, entry):
+        pytest.skip("could not take foreground focus")
+    hk.start()
+    hk._listener.wait()
+    time.sleep(0.2)  # "ready" comes just before the hook itself
+    try:
+        ctrl(up=False)
+        assert _type_and_read(root, entry, "hello world") == "hello world"
+        assert hk._mods_vk_down(), "the listener must still see the user's Ctrl"
+    finally:
+        ctrl(up=True)
+        hk.stop()
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(sys.platform != "win32", reason="SAPI is Windows-only")
 def test_transcribes_synthesized_russian_speech(tmp_path):
@@ -1554,6 +1585,16 @@ def test_reasoning_model_reply_survives_validation():
 # ------------------------------------------------------- insertion status text
 
 
+def _process(d):
+    """Work one recorded second off the way the worker thread does."""
+    from windictoo import app as app_mod
+
+    session = app_mod._Session(None, 0)
+    session.audio = np.zeros(16000, dtype=np.float32)
+    d._pending.append(session)
+    d._pipeline(session)
+
+
 def test_successful_typing_does_not_claim_the_text_is_in_the_clipboard(monkeypatch):
     """Typing is the default insertion path and never touches the clipboard,
     yet every successful dictation used to end with "the text is in the
@@ -1565,7 +1606,7 @@ def test_successful_typing_does_not_claim_the_text_is_in_the_clipboard(monkeypat
     monkeypatch.setattr(d.transcriber, "transcribe", lambda audio: ("Привет.", "ru"))
     monkeypatch.setattr(insert_mod, "insert", lambda *a, **k: "typed")
 
-    d._pipeline(np.zeros(16000, dtype=np.float32))
+    _process(d)
     assert d.state is app_mod.State.DONE
     assert d.message == "", f"claimed something about the clipboard: {d.message!r}"
 
@@ -1580,9 +1621,409 @@ def test_clipboard_only_still_tells_the_user_to_paste(monkeypatch):
     monkeypatch.setattr(d.transcriber, "transcribe", lambda audio: ("Привет.", "ru"))
     monkeypatch.setattr(insert_mod, "insert", lambda *a, **k: "clipboard_only")
 
-    d._pipeline(np.zeros(16000, dtype=np.float32))
+    _process(d)
     assert d.state is app_mod.State.DONE
     assert d.message == i18n.t("app.clipboard_paste_hint")
+
+
+# --------------------------------------------- dictations that follow closely
+
+
+class _Mic:
+    """Stands in for the recorder: remembers what was asked of it, in order,
+    and fails like a real one would if two recordings ever overlapped."""
+
+    pinned_index = None
+    active_device_name = "test"
+
+    def __init__(self, open_sec=0.0, tail_sec=0.0):
+        self.open_sec, self.tail_sec = open_sec, tail_sec
+        self.calls, self.running, self.count = [], False, 0
+
+    def start(self):
+        import time
+
+        time.sleep(self.open_sec)
+        assert not self.running, "a recording was started inside another one"
+        self.running = True
+        self.count += 1
+        self.calls.append("start")
+
+    def stop(self):
+        import time
+
+        assert self.running, "stopped a recording that never started"
+        time.sleep(self.tail_sec)
+        self.running = False
+        self.calls.append("stop")
+        return np.full(16000, self.count, dtype=np.float32)
+
+    def cancel(self):
+        self.running = False
+        self.calls.append("cancel")
+
+
+def _dictation(monkeypatch, mic, recognise_sec=0.0):
+    """A Dictation whose recogniser answers with the number of the recording,
+    and the list of texts it inserted (with whether a key was held then)."""
+    import time
+
+    from windictoo import app as app_mod
+    from windictoo import insert as insert_mod
+
+    d = app_mod.Dictation(Config(refine_enabled=False))
+    d.recorder = mic
+
+    def transcribe(audio):
+        time.sleep(recognise_sec)
+        return f"text {int(audio[0])}", "ru"
+
+    inserted = []
+    monkeypatch.setattr(d.transcriber, "transcribe", transcribe)
+    monkeypatch.setattr(insert_mod, "foreground_window", lambda: 0)
+    monkeypatch.setattr(insert_mod, "insert",
+                        lambda text, *a, **k: inserted.append((text, k["dictating"]())) or "typed")
+    return d, inserted
+
+
+def _wait_until(condition, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+def test_the_next_dictation_starts_while_the_last_is_still_recognised(monkeypatch):
+    """Up to 1.9.0 the key did nothing until the last text was in place and a
+    further 1.5 s had passed; whatever was said into it was lost."""
+    from windictoo.app import State
+
+    mic = _Mic()
+    d, inserted = _dictation(monkeypatch, mic, recognise_sec=0.3)
+    for _ in range(3):
+        d.on_hotkey_down()
+        assert d.state is State.RECORDING and mic.running, "the press was ignored"
+        d.on_hotkey_up()
+    assert inserted == [], "test premise: the first one is still being recognised"
+    _wait_until(lambda: len(inserted) == 3)
+    assert [text for text, _ in inserted] == ["text 1", "text 2", "text 3"]
+    _wait_until(lambda: not d.busy)
+
+
+def test_the_key_works_again_right_after_the_text_is_in(monkeypatch):
+    from windictoo.app import State
+
+    d, inserted = _dictation(monkeypatch, _Mic())
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    _wait_until(lambda: d.state is State.DONE)
+    d.on_hotkey_down()
+    assert d.state is State.RECORDING
+    # The "done" of the first one must not end the display of the second.
+    import time
+
+    time.sleep(1.7)
+    assert d.state is State.RECORDING
+    d.cancel()
+
+
+def test_a_running_recording_stays_on_screen_while_the_last_one_finishes(monkeypatch):
+    from windictoo.app import State
+
+    d, inserted = _dictation(monkeypatch, _Mic(), recognise_sec=0.1)
+    seen = []
+    d.on_state_change = seen.append
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    d.on_hotkey_down()
+    _wait_until(lambda: inserted)
+    assert inserted == [("text 1", True)], "the insertion must know a key is held"
+    assert d.state is State.RECORDING
+    assert seen[-1] is State.RECORDING
+    d.on_hotkey_up()
+    _wait_until(lambda: len(inserted) == 2)
+    _wait_until(lambda: d.state is State.DONE)
+
+
+def test_a_press_inside_the_tail_waits_for_it(monkeypatch):
+    """The recorder records on for a moment after a release. A new press in
+    that moment must get a recording of its own, not vanish into the last."""
+    import threading
+
+    mic = _Mic(tail_sec=0.2)
+    d, inserted = _dictation(monkeypatch, mic)
+    d.on_hotkey_down()
+    up = threading.Thread(target=d.on_hotkey_up)
+    up.start()
+    _wait_until(lambda: d.busy)
+    d.on_hotkey_down()  # returns once the microphone really runs
+    assert mic.calls == ["start", "stop", "start"]
+    up.join()
+    d.on_hotkey_up()
+    _wait_until(lambda: len(inserted) == 2)
+
+
+def test_a_tap_shorter_than_the_microphone_needs_leaves_it_closed(monkeypatch):
+    import threading
+
+    mic = _Mic(open_sec=0.2)
+    d, _ = _dictation(monkeypatch, mic)
+    down = threading.Thread(target=d.on_hotkey_down)
+    down.start()
+    _wait_until(lambda: d.state.value == "recording")
+    d.on_hotkey_up()
+    down.join()
+    assert mic.calls == ["start", "stop"] and not mic.running
+
+
+def test_escape_drops_only_the_dictation_being_spoken(monkeypatch):
+    from windictoo.app import State
+
+    mic = _Mic()
+    d, inserted = _dictation(monkeypatch, mic, recognise_sec=0.2)
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    d.on_hotkey_down()
+    d.cancel()
+    assert mic.calls[-1] == "cancel"
+    _wait_until(lambda: not d.busy)
+    assert [text for text, _ in inserted] == ["text 1"]
+    # With nothing being spoken, cancelling drops what is still on its way.
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    d.cancel()
+    assert d.state is State.CANCELLED and not d.busy
+    import time
+
+    time.sleep(0.4)
+    assert len(inserted) == 1
+    _wait_until(lambda: d.state is State.IDLE)
+
+
+def test_trouble_with_an_earlier_dictation_is_told_after_the_recording(monkeypatch):
+    from windictoo import insert as insert_mod
+    from windictoo.app import State
+
+    d, _ = _dictation(monkeypatch, _Mic(), recognise_sec=0.1)
+    results = iter(["failed", "typed"])
+    monkeypatch.setattr(insert_mod, "insert", lambda *a, **k: next(results))
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    d.on_hotkey_down()
+    _wait_until(lambda: not d.busy)
+    assert d.state is State.RECORDING and d.message == ""
+    d.on_hotkey_up()
+    _wait_until(lambda: d.state is State.DONE)
+    assert d.message == i18n.t("app.insert_failed")
+
+
+def test_a_microphone_that_fails_to_open_does_not_block_the_next_press(monkeypatch):
+    from windictoo.app import State
+
+    mic = _Mic()
+    d, inserted = _dictation(monkeypatch, mic)
+    working = mic.start
+    mic.start = lambda: (_ for _ in ()).throw(RuntimeError("busy"))
+    d.on_hotkey_down()
+    assert d.state is State.ERROR
+    d.on_hotkey_up()
+    mic.start = working
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    _wait_until(lambda: inserted)
+
+
+def test_the_window_gets_the_text_it_asked_for_and_no_other(monkeypatch):
+    d, inserted = _dictation(monkeypatch, _Mic())
+    shown = []
+    d.start(sink=shown.append)
+    d.stop_and_process()
+    d.on_hotkey_down()
+    d.on_hotkey_up()
+    _wait_until(lambda: inserted)
+    assert shown == ["text 1"] and [t for t, _ in inserted] == ["text 2"]
+
+
+# --------------------------------------------------------- one key as a hotkey
+
+
+def _single_key(events):
+    fired = []
+    hk = hotkey.HotkeyListener(
+        [hotkey.SINGLE_KEY],
+        on_press=lambda: fired.append("down"),
+        on_release=lambda: fired.append("up"),
+        on_cancel=lambda: fired.append("cancel"),
+    )
+    return fired, _feed_hotkey(hk, events), hk
+
+
+def test_the_right_ctrl_alone_can_be_the_hotkey():
+    kd, ku = 0x0100, 0x0101
+    fired, suppressed, _ = _single_key(
+        [(kd, 0xA3), (kd, 0xA3), (kd, 0xA3), (ku, 0xA3), (kd, 0xA2), (ku, 0xA2)])
+    assert fired == ["down", "up"], "auto-repeat or the left Ctrl must not count"
+    assert suppressed == [], "it is still a Ctrl to every other program"
+    assert hotkey.describe([hotkey.SINGLE_KEY]) == i18n.t("hotkey.ctrl_r")
+
+
+def test_a_shortcut_with_the_right_ctrl_is_not_a_dictation():
+    kd, ku = 0x0100, 0x0101
+    fired, _, _ = _single_key([(kd, 0xA3), (kd, 0x43), (ku, 0x43), (ku, 0xA3)])
+    assert fired == ["down", "cancel"]
+
+
+def test_a_key_pressed_later_does_not_end_a_long_dictation(monkeypatch):
+    clock = iter([100.0, 100.0 + hotkey.SHORTCUT_SEC + 0.1])
+    monkeypatch.setattr(hotkey.time, "monotonic", lambda: next(clock))
+    kd, ku = 0x0100, 0x0101
+    fired, _, _ = _single_key([(kd, 0xA3), (kd, 0x41), (ku, 0x41), (ku, 0xA3)])
+    assert fired == ["down", "up"]
+
+
+def test_our_own_key_events_never_reach_the_hotkey():
+    """Text is typed with Ctrl reported as released while the user may be
+    holding it for the next dictation; that must not end the recording."""
+    from windictoo import insert
+
+    fired = []
+    hk = hotkey.HotkeyListener(["ctrl", "space"], on_press=lambda: fired.append("down"),
+                               on_release=lambda: fired.append("up"), on_cancel=lambda: None)
+    kd, ku = 0x0100, 0x0101
+    _feed_hotkey(hk, [(kd, 0xA2), (kd, 0x20)])
+
+    class Own:
+        vkCode, dwExtraInfo = 0xA2, insert.OWN_EVENT
+
+    hk._win32_filter(ku, Own)
+    assert fired == ["down"]
+    _feed_hotkey(hk, [(ku, 0x20)])
+    assert fired == ["down", "up"]
+
+
+# --------------------------------------------------- recognising while recording
+
+
+def _noise(sec, rate, level):
+    return (np.random.default_rng(1).standard_normal(int(sec * rate)) * level).astype(np.float32)
+
+
+def _room(sec, rate=16000):
+    return _noise(sec, rate, 0.0005)
+
+
+def _speech(sec, rate=16000, level=0.1):
+    """Noise with a short gap after every "syllable", as speech has."""
+    audio = _noise(sec, rate, level)
+    beat, gap = int(0.3 * rate), int(0.06 * rate)
+    for i in range(beat - gap, audio.size, beat):
+        audio[i:i + gap] *= 0.0005 / level
+    return audio
+
+
+class _Hears:
+    """A recogniser that answers with the seconds it was given."""
+
+    def __init__(self):
+        self.heard = []
+
+    def transcribe(self, audio):
+        self.heard.append(audio.size / 16000)
+        return f"[{len(self.heard)}]", "ru"
+
+
+def _speak(rate, *parts):
+    """Feed `parts` to a LiveRecognition as the audio callback would, all at
+    once; returns it, the recogniser and the complete recording at 16 kHz."""
+    from windictoo import audio, live
+
+    whole = np.concatenate(parts)
+    blocks: list = []
+    hears = _Hears()
+    lr = live.LiveRecognition(hears, blocks, rate)
+    for i in range(0, whole.size, 1024):
+        blocks.append(whole[i:i + 1024])
+    return lr, hears, audio._resample(whole, rate, 16000)
+
+
+@pytest.mark.parametrize("rate", [16000, 44100, 48000])
+def test_only_the_rest_is_left_when_the_key_comes_up(rate):
+    lr, hears, whole = _speak(
+        rate, _room(0.3, rate), _speech(22, rate), _room(0.8, rate), _speech(6, rate))
+    _wait_until(lambda: hears.heard)
+    text, language = lr.finish(whole)
+    assert (text, language) == ("[1] [2]", "ru")
+    first, rest, around = hears.heard
+    assert abs(around - 12) < 0.01, "the seconds around the cut are heard once more"
+    assert 22.4 < first < 23.0, "the cut belongs inside the pause"
+    assert abs(first + rest - whole.size / 16000) < 0.01, "audio was lost or heard twice"
+
+
+def test_punctuation_at_a_cut_comes_from_hearing_it_whole():
+    from windictoo.live import mend
+
+    # The speaker only stopped to think ...
+    assert mend("Открой папку и посмотри.", "Какие снимки лишние?",
+                "папку и посмотри, какие снимки") \
+        == ("Открой папку и посмотри,", "какие снимки лишние?")
+    # ... or really did finish.
+    assert mend("Готово.", "Поехали дальше.", "Готово. Поехали") == ("Готово.", "Поехали дальше.")
+    # A dash of its own stays with its word.
+    assert mend("Это так.", "Просто.", "это так — просто") == ("Это так —", "просто")
+    # Not found, or found twice: leave it alone rather than guess.
+    assert mend("Раз два.", "Три.", "что-то другое") == ("Раз два.", "Три.")
+    assert mend("да.", "Да.", "да, да, да") == ("да.", "Да.")
+    assert mend("", "Да.", "да") == ("", "Да.")
+
+
+def test_a_short_dictation_is_recognised_in_one_piece():
+    lr, hears, whole = _speak(16000, _speech(8), _room(1.0), _speech(8))
+    import time
+
+    time.sleep(0.6)
+    assert lr.finish(whole)[0] == "[1]"
+    assert hears.heard == [whole.size / 16000]
+
+
+def test_silence_after_the_last_words_is_not_recognised():
+    """Given nothing but room noise the model makes a word up."""
+    lr, hears, whole = _speak(16000, _speech(21), _room(1.5))
+    _wait_until(lambda: hears.heard)
+    assert lr.finish(whole)[0] == "[1]"
+    assert len(hears.heard) == 1
+
+
+def test_a_soft_last_word_is_not_taken_for_silence():
+    lr, hears, whole = _speak(16000, _speech(21), _room(1.5), _speech(0.3, level=0.0015), _room(0.3))
+    _wait_until(lambda: hears.heard)
+    assert lr.finish(whole)[0] == "[1] [2]"
+
+
+def test_a_failure_on_the_way_costs_nothing():
+    from windictoo import live
+
+    class Fails(_Hears):
+        def transcribe(self, audio):
+            if not self.heard:
+                self.heard.append(0)
+                raise RuntimeError("no memory")
+            return super().transcribe(audio)
+
+    whole = np.concatenate([_speech(21), _room(1.0), _speech(3)])
+    hears = Fails()
+    lr = live.LiveRecognition(hears, [whole], 16000)
+    _wait_until(lambda: hears.heard)
+    assert lr.finish(whole)[0] == "[2]"
+    assert hears.heard[-1] == whole.size / 16000, "the whole dictation must be recognised instead"
+
+
+def test_numpy_does_not_set_aside_memory_for_every_core():
+    """749 MB on a 32-thread machine, before anything was recognised."""
+    import os
+
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
 
 
 # ------------------------------------------------------------ engine catalogue

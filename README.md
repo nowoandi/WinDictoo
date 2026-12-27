@@ -65,7 +65,16 @@ The only later download is the recognition model on first run — from
   two keys, comfortable to hold with one hand (Alt+Space is taken by the
   Windows system menu and isn't used):
   - *hold*: records while the keys are held; transcribes on release;
-  - *toggle*: press once to start, press again to stop.
+  - *toggle*: press once to start, press again to stop;
+  - a single key works instead of a combination: the right **Ctrl**.
+- **Speak the next phrase right away.** Recording does not wait for the last
+  dictation to be recognised and typed: texts queue up and go in in order. Esc
+  drops only the dictation you are speaking at that moment.
+- **A long dictation is recognised while you speak** (GigaAM and Parakeet):
+  when the key comes up only the last piece is left. A piece is cut off at a
+  pause, after 15 seconds at the earliest, and the seconds around the cut are
+  heard once more in one go, so that stopping to think does not become a full
+  stop.
 - **Local recognition**, CPU-only with int8 quantization:
   [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
   (CTranslate2) for the Whisper sizes,

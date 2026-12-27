@@ -185,6 +185,20 @@ STRINGS: dict[str, dict[str, str]] = {
         "ru": "Сочетание", "en": "Combination", "de": "Kombination", "fr": "Combinaison",
         "es": "Combinación", "zh": "组合键", "tr": "Kombinasyon", "hy": "Համադրություն",
     },
+    "gen.hotkey_hint": {
+        "ru": "Нажмите на сочетание, чтобы сменить его. Можно и одной клавишей: нажмите и отпустите правый Ctrl.",
+        "en": "Click the combination to change it. A single key works too: press and release the right Ctrl.",
+        "de": "Zum Ändern auf die Kombination klicken. Eine einzelne Taste geht auch: Strg rechts drücken und loslassen.",
+        "fr": "Cliquez sur la combinaison pour la changer. Une seule touche suffit aussi : appuyez sur Ctrl droite puis relâchez.",
+        "es": "Haz clic en la combinación para cambiarla. También vale una sola tecla: pulsa y suelta Ctrl derecha.",
+        "zh": "点击组合键即可更改。也可以只用一个键：按下并松开右 Ctrl。",
+        "tr": "Değiştirmek için kombinasyona tıklayın. Tek tuş da olur: sağ Ctrl'ye basıp bırakın.",
+        "hy": "Սեղմեք համադրության վրա՝ այն փոխելու համար։ Կարելի է և մեկ ստեղնով՝ սեղմեք և բաց թողեք աջ Ctrl-ը։",
+    },
+    "hotkey.ctrl_r": {
+        "ru": "Правый Ctrl", "en": "Right Ctrl", "de": "Strg rechts", "fr": "Ctrl droite",
+        "es": "Ctrl derecha", "zh": "右 Ctrl", "tr": "Sağ Ctrl", "hy": "Աջ Ctrl",
+    },
     "gen.mode_hold": {
         "ru": "Удержание", "en": "Hold", "de": "Halten", "fr": "Maintien",
         "es": "Mantener", "zh": "按住", "tr": "Basılı Tut", "hy": "Պահել",

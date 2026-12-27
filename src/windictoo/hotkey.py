@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 
 from pynput import keyboard
+
+from . import i18n
+from .insert import OWN_EVENT
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +27,17 @@ _MODIFIER_ALIASES: dict[str, set] = {
     "win": {keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r},
 }
 
+# The one key that may be a hotkey all by itself. Andrey, 27.12.2026: «это
+# упрощает работу в том плане, что ты не перепутаешь … как возможность именно
+# так настраивать, можно сделать». Only the right Ctrl: the left one starts
+# every Ctrl+C, Alt and Win open menus, and Windows itself listens to a long
+# press of Shift.
+SINGLE_KEY = "ctrl_r"
+# Another key joining it this early means a shortcut, not a dictation.
+SHORTCUT_SEC = 1.0
+
 _NAMED_KEYS = {
+    SINGLE_KEY: keyboard.Key.ctrl_r,
     "space": keyboard.Key.space,
     "enter": keyboard.Key.enter,
     "tab": keyboard.Key.tab,
@@ -45,7 +59,7 @@ _MOD_VK_GROUPS: dict[str, frozenset[int]] = {
     "win": frozenset({0x5B, 0x5C}),
 }
 _ALL_MOD_VKS = frozenset().union(*_MOD_VK_GROUPS.values())
-_NAMED_VK = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "esc": 0x1B}
+_NAMED_VK = {SINGLE_KEY: 0xA3, "space": 0x20, "enter": 0x0D, "tab": 0x09, "esc": 0x1B}
 
 
 def token_to_vk(token: str) -> int | None:
@@ -77,7 +91,7 @@ def parse(spec: list[str]) -> tuple[list[str], object]:
 
 
 def describe(spec: list[str]) -> str:
-    return " + ".join(s.capitalize() for s in spec)
+    return " + ".join(i18n.t("hotkey.ctrl_r") if s == SINGLE_KEY else s.capitalize() for s in spec)
 
 
 class HotkeyListener:
@@ -106,6 +120,8 @@ class HotkeyListener:
         self._mod_groups = [_MOD_VK_GROUPS[m] for m in self.mods]
         self._down_vks: set[int] = set()
         self._suppress = suppress and bool(self.mods) and self._main_vk is not None
+        self._single = self.spec == [SINGLE_KEY]
+        self._pressed_at = 0.0
 
     def _mods_vk_down(self) -> bool:
         return all(bool(g & self._down_vks) for g in self._mod_groups)
@@ -122,6 +138,23 @@ class HotkeyListener:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _single_key(self, vk: int, down: bool, up: bool) -> None:
+        """The hotkey is one key that other shortcuts use too, so it is never
+        swallowed, and a key joining it early calls the dictation off."""
+        if vk != self._main_vk:
+            if down and self._active and time.monotonic() - self._pressed_at < SHORTCUT_SEC:
+                self._active = False
+                self._fire(self._on_cancel)
+        elif down and not self._main_suppressed:
+            self._main_suppressed = self._active = True
+            self._pressed_at = time.monotonic()
+            self._fire(self._on_press)
+        elif up:
+            self._main_suppressed = False
+            if self._active:
+                self._active = False
+                self._fire(self._on_release)
+
     def _win32_filter(self, msg, data) -> None:
         """Runs for every key event on the hook thread. Detects the combo by
         virtual-key code, drives the press/release callbacks, and swallows the
@@ -130,13 +163,17 @@ class HotkeyListener:
         Because pynput does NOT dispatch on_press/on_release for a suppressed
         event, all hotkey logic lives here rather than in those callbacks.
         """
+        if getattr(data, "dwExtraInfo", None) == OWN_EVENT:
+            return
         suppress = False
         try:
             vk = data.vkCode
             down = msg in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
             up = msg in (_WM_KEYUP, _WM_SYSKEYUP)
 
-            if vk in _ALL_MOD_VKS:
+            if self._single and not (vk == 0x1B and self._active):
+                self._single_key(vk, down, up)
+            elif vk in _ALL_MOD_VKS:
                 if down:
                     self._down_vks.add(vk)
                 elif up:

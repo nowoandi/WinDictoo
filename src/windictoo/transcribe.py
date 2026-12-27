@@ -62,6 +62,10 @@ class Transcriber:
         self._engine = engine.make(cfg, self.spec)
         self._loaded = False
         self._lock = threading.Lock()
+        # One pass at a time: a finished dictation and the one being spoken
+        # after it (see windictoo.live) may both have something to recognise,
+        # and two passes at once are slower and take twice the memory.
+        self._pass = threading.Lock()
         self._unload_timer: threading.Timer | None = None
         # (megabytes on disk, megabytes expected) while a load is running,
         # None otherwise. Read by the interface to draw a progress bar; a
@@ -110,8 +114,9 @@ class Transcriber:
 
     def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:
         """Return (text, detected_language)."""
-        self.load()
-        raw, detected = self._engine.transcribe(audio)
+        with self._pass:
+            self.load()
+            raw, detected = self._engine.transcribe(audio)
         text = normalize_whitespace(strip_artifacts(raw))
         log.info("transcribed %d chars (lang=%s)", len(text), detected)
         self._schedule_unload()

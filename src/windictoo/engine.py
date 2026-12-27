@@ -322,6 +322,21 @@ class FasterWhisperEngine:
         return "".join(s.text for s in segments), getattr(info, "language", None)
 
 
+def _session_options(threads: int):
+    """Settings shared by both onnxruntime backends."""
+    import onnxruntime
+
+    # Honour the same thread slider Whisper uses; onnxruntime otherwise helps
+    # itself to every core, which makes dictation fight the foreground app for
+    # CPU on a laptop.
+    opts = onnxruntime.SessionOptions()
+    opts.intra_op_num_threads = threads
+    # The plan it caches for every input length it has seen is never reused,
+    # no two dictations being equally long, and never freed.
+    opts.enable_mem_pattern = False
+    return opts
+
+
 class OnnxAsrEngine:
     def __init__(self, cfg: Config, model: ModelSpec) -> None:
         self.cfg = cfg
@@ -332,14 +347,9 @@ class OnnxAsrEngine:
         if self._impl is not None:
             return
         import onnx_asr
-        import onnxruntime
 
         ONNX_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        # Honour the same thread slider Whisper uses; onnxruntime otherwise
-        # helps itself to every core, which makes dictation fight the
-        # foreground app for CPU on a laptop.
-        opts = onnxruntime.SessionOptions()
-        opts.intra_op_num_threads = self.cfg.threads
+        opts = _session_options(self.cfg.threads)
         log.info(
             "loading %s (%s, %d threads)",
             self.model.backend, self.model.quantization or "float32", self.cfg.threads,
@@ -417,6 +427,7 @@ class OnnxCtcEngine:
         self.model = model
         self._frontend = None
         self._asr = None
+        self._run_options = None
         self._blank = 0
         self._tokens: dict[int, str] = {}
 
@@ -433,8 +444,7 @@ class OnnxCtcEngine:
         except LocalEntryNotFoundError:
             root = fetch(self.model, files, local_only=False)
         package = root / self.model.backend
-        opts = onnxruntime.SessionOptions()
-        opts.intra_op_num_threads = self.cfg.threads
+        opts = _session_options(self.cfg.threads)
         log.info(
             "loading %s/%s (%s, %d threads)",
             self.model.hf_repo, self.model.backend, self.model.quantization, self.cfg.threads,
@@ -451,6 +461,12 @@ class OnnxCtcEngine:
                 tokens[int(index)] = token.replace("▁", " ")
         self._blank = int(asr.get_modelmeta().custom_metadata_map["blank_id"])
         self._tokens = tokens
+        # onnxruntime keeps whatever the longest pass so far needed: one
+        # dictation of 97 seconds left 2.2 GB behind until the program was
+        # closed (24.12.2026). This hands it back after every pass, for about
+        # 3 % of its time.
+        self._run_options = onnxruntime.RunOptions()
+        self._run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
         self._frontend = frontend
         self._asr = asr
         log.info("model loaded")
@@ -459,8 +475,9 @@ class OnnxCtcEngine:
         features, lengths = self._frontend.run(None, {
             "waveforms": audio[None, :].astype(np.float32, copy=False),
             "waveform_lengths": np.array([audio.size], dtype=np.int64),
-        })
-        log_probs, encoded = self._asr.run(None, {"features": features, "feature_lengths": lengths})
+        }, self._run_options)
+        log_probs, encoded = self._asr.run(
+            None, {"features": features, "feature_lengths": lengths}, self._run_options)
         return ctc_greedy(log_probs[0], int(encoded[0]), self._blank, self._tokens).strip()
 
     def transcribe(self, audio: np.ndarray) -> tuple[str, str | None]:

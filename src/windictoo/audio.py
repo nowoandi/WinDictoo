@@ -514,6 +514,15 @@ class Recorder:
             log.info("recording started (pre-roll %d ms)",
                      self._preroll_samples * 1000 // max(1, self._stream_rate))
 
+    def live_blocks(self) -> tuple[list[np.ndarray], int]:
+        """The running recording as it grows, and its sample rate.
+
+        The list itself, not a copy: stop() hands it over and starts another,
+        so a reader that is a moment behind still sees only its own recording.
+        """
+        with self._lock:
+            return self._chunks, self._stream_rate
+
     def _wait_tail(self) -> None:
         """Keep capturing for Config.tail_ms after the key came up. Polls so a
         cancel arriving mid-wait (which clears is_recording) ends it at once."""

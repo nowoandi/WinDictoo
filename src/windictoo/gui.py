@@ -18,7 +18,7 @@ from . import (autostart, engine, i18n, insert as _insert, model_updates, oldver
                refine, theme, update)
 from .app import Dictation, State
 from .config import CONFIG_DIR, LOG_PATH, Config
-from .hotkey import describe
+from .hotkey import SINGLE_KEY, describe
 from .transcribe import ModelNotDownloaded, Transcriber
 from .widgets import Equalizer, MicIndicator, aa_image
 
@@ -64,6 +64,7 @@ _MOD_KEYSYMS = {
     "Shift_L": "shift", "Shift_R": "shift",
     "Super_L": "win", "Super_R": "win",
 }
+SINGLE_KEYSYM = "Control_R"  # what tk calls hotkey.SINGLE_KEY
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -406,7 +407,7 @@ class WinDictooGUI:
         # Button reflects what a click will do next.
         if state is State.RECORDING:
             self.test_btn.configure(text=i18n.t("main.btn_stop"), fg_color=theme.DANGER, hover_color="#e03e5c")
-        elif state is State.IDLE:
+        elif state in (State.IDLE, State.DONE, State.CANCELLED, State.ERROR):
             self.test_btn.configure(text=i18n.t("main.btn_start"), fg_color=theme.ACCENT,
                                     hover_color=theme.ACCENT_HOVER, text_color=theme.ON_ACCENT)
         else:
@@ -909,16 +910,13 @@ class WinDictooGUI:
         if self.dictation.state is State.RECORDING:
             self.dictation.stop_and_process()
             return
-        if self.dictation.state is not State.IDLE:
+        # One at a time here: the box shows a single text, so a second one
+        # would replace the first before anybody read it.
+        if self.dictation.busy:
             return
         self._show_result(i18n.t("state.recording"))
-
-        def sink(text: str) -> None:
-            self.root.after(0, lambda: self._show_result(text))
-            self.dictation.sink = None
-
-        self.dictation.sink = sink
-        self.dictation.start()
+        self.dictation.start(
+            sink=lambda text: self.root.after(0, lambda: self._show_result(text)))
 
     # --------------------------------------------------------------- settings
 
@@ -1005,6 +1003,8 @@ class WinDictooGUI:
         self.hk_btn.pack(side="right")
         self.hk_err = ctk.CTkLabel(c1, text="", font=_font(11), text_color=theme.DANGER)
         self.hk_err.pack(anchor="w", padx=14)
+        ctk.CTkLabel(c1, text=i18n.t("gen.hotkey_hint"), font=_font(11), text_color=theme.MUTED,
+                     wraplength=460, justify="left").pack(anchor="w", padx=14, pady=(0, 4))
         mode_hold, mode_toggle = i18n.t("gen.mode_hold"), i18n.t("gen.mode_toggle")
         mode = self._segmented(
             c1, [mode_hold, mode_toggle],
@@ -1620,6 +1620,7 @@ class WinDictooGUI:
 
         def finish(spec: list[str] | None) -> None:
             self.settings_win.unbind("<KeyPress>", bid)
+            self.settings_win.unbind("<KeyRelease>", bid_up)
             if spec is None:
                 self.apply_hotkey(self.cfg.hotkey)  # re-arm the old combo
                 self.hk_btn.configure(text=describe(self.cfg.hotkey))
@@ -1650,7 +1651,13 @@ class WinDictooGUI:
             finish(mods + [main])
             return "break"
 
+        def on_release(event) -> None:
+            # Pressed and let go again with nothing else: that key alone.
+            if event.keysym == SINGLE_KEYSYM and mods == ["ctrl"]:
+                finish([SINGLE_KEY])
+
         bid = self.settings_win.bind("<KeyPress>", on_press)
+        bid_up = self.settings_win.bind("<KeyRelease>", on_release)
         self.settings_win.focus_force()
 
     @staticmethod
