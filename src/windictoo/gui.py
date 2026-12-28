@@ -7,10 +7,12 @@ thread with ``after``.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import threading
 import tkinter as tk
+from ctypes import wintypes
 
 import customtkinter as ctk
 
@@ -73,6 +75,45 @@ ctk.set_default_color_theme("blue")
 
 def _font(size: int, weight: str = "normal") -> ctk.CTkFont:
     return ctk.CTkFont(family="Segoe UI", size=size, weight=weight)
+
+
+class _ScrollTab(ctk.CTkScrollableFrame):
+    """The inside of a settings tab. Scrolls when the window is too low for it
+    and shows the bar only then."""
+
+    def __init__(self, tab) -> None:
+        super().__init__(tab, fg_color=theme.CARD, corner_radius=0,
+                         scrollbar_button_color=theme.STROKE,
+                         scrollbar_button_hover_color=theme.MUTED)
+        # CTk moves 20 units per notch of the wheel; at its 1 px a unit that
+        # is a dozen notches to the bottom of the General tab.
+        self._parent_canvas.configure(yscrollincrement=3, yscrollcommand=self._on_view)
+        self.pack(fill="both", expand=True)
+
+    def _on_view(self, first: str, last: str) -> None:
+        self._scrollbar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            self._scrollbar.grid_remove()
+        else:
+            self._scrollbar.grid()
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
+def _work_area(win) -> wintypes.RECT:
+    """The part of the window's monitor that the taskbar leaves free."""
+    user32 = ctypes.WinDLL("user32")
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]
+    info = _MonitorInfo(size=ctypes.sizeof(_MonitorInfo))
+    monitor = user32.MonitorFromWindow(win.winfo_id(), 2)  # the nearest one
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise ctypes.WinError()
+    return info.work
 
 
 class WinDictooGUI:
@@ -796,37 +837,39 @@ class WinDictooGUI:
         t_refinement, t_privacy = i18n.t("tabs.refinement"), i18n.t("tabs.privacy")
         for name in (t_general, t_recognition, t_refinement, t_privacy):
             tabs.add(name)
-        self._tab_general(tabs.tab(t_general))
-        self._tab_transcription(tabs.tab(t_recognition))
-        self._tab_refinement(tabs.tab(t_refinement))
-        self._tab_privacy(tabs.tab(t_privacy))
+        areas = [_ScrollTab(tabs.tab(name))
+                 for name in (t_general, t_recognition, t_refinement, t_privacy)]
+        self._tab_general(areas[0])
+        self._tab_transcription(areas[1])
+        self._tab_refinement(areas[2])
+        self._tab_privacy(areas[3])
         _recolor_tabs()
 
         # Fit the height to the tallest tab, capped to the monitor's work
-        # area: a fixed 720 clipped the bottom of the General tab once it
-        # grew to six cards, silently hiding the autostart switch.
+        # area; what does not fit there scrolls. The width leaves room for
+        # the bar next to the hints, which wrap at a fixed 460-470.
         win.update_idletasks()
+        width, lowest = 590, 520
         try:
-            import ctypes
-
             scale = ctk.ScalingTracker.get_window_scaling(win)
-            tallest = max(
-                tabs.tab(n).winfo_reqheight()
-                for n in (t_general, t_recognition, t_refinement, t_privacy)
-            )
-
-            class _RECT(ctypes.Structure):
-                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-            work = _RECT()
-            ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)
-            need = int(tallest / scale) + 162  # + tab bar and paddings
-            cap = int((work.bottom - work.top - 60) / scale)
-            win.geometry(f"560x{max(600, min(need, cap))}")
+            work = _work_area(self.root)
+            need = int(max(area.winfo_reqheight() for area in areas) / scale) + 162  # + tab bar and paddings
+            cap = int((work.bottom - work.top) / scale) - 60  # - title bar
+            height = min(max(600, need), cap)
+            lowest = min(lowest, cap)
+            # Over the main window, but never past the edge of the screen: the
+            # corner Windows picks does not take the height into account.
+            # Not winfo_x: that is 0 until the main window was shown once, and
+            # with autostart it may never have been.
+            x, y = (int(v) for v in self.root.wm_geometry().split("+")[1:])
+            x -= int((width - 420) * scale / 2)  # 420: the main window's width
+            x = max(work.left, min(x, work.right - int((width + 16) * scale)))
+            y = max(work.top, min(y, work.bottom - int((height + 50) * scale)))
+            win.geometry(f"{width}x{height}+{x}+{y}")
         except Exception:  # noqa: BLE001 - sizing must never break Settings
-            win.geometry("560x760")
-        win.minsize(520, 520)
+            log.exception("settings window could not be fitted to the screen")
+            win.geometry(f"{width}x600")
+        win.minsize(width, lowest)
 
     def _card(self, parent, title: str) -> ctk.CTkFrame:
         outer = ctk.CTkFrame(parent, fg_color=theme.CARD_HI, corner_radius=theme.RADIUS_CARD,

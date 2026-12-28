@@ -76,9 +76,50 @@ def main() -> int:
     gui.open_settings()
     gui.root.update()  # force widget realization
     assert gui.settings_win is not None and gui.settings_win.winfo_exists()
-    gui._build_overlay()
+    gui._render_overlay(State.RECORDING)
     gui.root.update()
+    gui._render_overlay(State.IDLE)
     print("[OK] GUI main window, settings tabs and overlay build")
+
+    # 1b'. On a small laptop the settings are taller than the screen: the
+    # window has to stay on it and every tab has to scroll to its last card.
+    from ctypes import wintypes
+
+    from windictoo import gui as gui_module
+
+    real_area = gui_module._work_area
+    gui_module._work_area = lambda win: wintypes.RECT(0, 0, 1366, 728)
+    gui.settings_win.destroy()
+    gui.open_settings()
+    gui_module._work_area = real_area
+    gui.root.update()
+    win = gui.settings_win
+    assert win.winfo_rooty() + win.winfo_height() <= 728, "settings must not leave the screen"
+
+    def scroll_tabs(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, gui_module._ScrollTab):
+                yield child
+            yield from scroll_tabs(child)
+
+    tabs = next(w for w in win.winfo_children() if hasattr(w, "_name_list"))
+    areas = list(scroll_tabs(win))
+    assert len(areas) == len(tabs._name_list)
+    for name, area in zip(tabs._name_list, areas):
+        tabs.set(name)
+        # CTkTabview.set() hides the other tabs 100 ms later; switching on
+        # before that would hide the next one instead.
+        until = time.monotonic() + 0.2
+        while time.monotonic() < until:
+            gui.root.update()
+        canvas = area._parent_canvas
+        for _ in range(40):
+            area.winfo_children()[0].event_generate("<MouseWheel>", delta=-120, x=2, y=2)
+            gui.root.update()
+        last = area.winfo_children()[-1]
+        assert (last.winfo_rooty() + last.winfo_height()
+                <= canvas.winfo_rooty() + canvas.winfo_height()), f"{name}: the end is out of reach"
+    print("[OK] settings scroll to the end on a 768-pixel screen")
 
     # 1c. The result box's placeholder must never leak into real content.
     # It shares one editable widget with the transcript, so the risk is that
@@ -152,11 +193,9 @@ def main() -> int:
         result["text"] = text
         done.set()
 
-    dictation.sink = sink
-
     # Simulate: start recording, feed synthesized audio, process.
     audio = load_wav(wav)
-    dictation.start()
+    dictation.start(sink=sink)
     assert dictation.state is State.RECORDING
     # Replace the live mic buffer with our synthesized speech. The recorder
     # decides "too short" from how long the key was held, not from the buffer
