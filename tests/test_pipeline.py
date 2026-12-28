@@ -48,10 +48,15 @@ def test_hotkey_rejects_modifier_only():
 
 def test_token_to_vk():
     assert hotkey.token_to_vk("space") == 0x20
-    assert hotkey.token_to_vk("f9") == 0x78
     assert hotkey.token_to_vk("a") == 0x41
     assert hotkey.token_to_vk("1") == 0x31
     assert hotkey.token_to_vk("weird") is None
+    assert hotkey.token_to_vk("f1") == 0x70
+    assert hotkey.token_to_vk("f9") == 0x78
+    assert hotkey.token_to_vk("f12") == 0x7B
+    assert hotkey.token_to_vk("f13") == 0x7C
+    assert hotkey.token_to_vk("f24") == 0x87
+    assert hotkey.token_to_vk("f25") is None
 
 
 def _feed_hotkey(hk, events_msg_vk):
