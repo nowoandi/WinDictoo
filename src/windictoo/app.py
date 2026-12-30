@@ -19,6 +19,10 @@ from .transcribe import Transcriber
 log = logging.getLogger(__name__)
 
 
+# The microphone is normally open within 0.1 to 0.4 s of the key going down.
+MIC_LATE_SEC = 0.7
+
+
 class State(enum.StrEnum):
     IDLE = "idle"
     RECORDING = "recording"
@@ -46,6 +50,7 @@ class _Session:
         self.opened = threading.Event()
         self.captured = threading.Event()
         self.started = False  # False after `opened`: nothing is being recorded
+        self.late = False  # the user has been told that it takes unusually long
         self.live: LiveRecognition | None = None
         self.audio: np.ndarray | None = None
 
@@ -175,6 +180,9 @@ class Dictation:
             previous, self._previous = self._previous, session
             self._recording = session
             self._set_state(State.RECORDING)
+        late = threading.Timer(MIC_LATE_SEC, self._tell_microphone_is_late, (session,))
+        late.daemon = True
+        late.start()
         if previous is not None:
             previous.captured.wait()
         problem = None
@@ -190,15 +198,28 @@ class Dictation:
             log.exception("could not start recording")
             problem = i18n.t("app.mic_unavailable", error=exc)
         finally:
+            late.cancel()
             if not session.started:
                 session.captured.set()
-            session.opened.set()
+            with self._lock:
+                session.opened.set()
+                if self._recording is session and self.message:
+                    self._set_state(State.RECORDING)  # now it is listening
         if problem is not None:
             with self._lock:
                 if self._recording is session:
                     self._recording = None
             self._report(State.ERROR, problem)
             self._reset_later()
+
+    def _tell_microphone_is_late(self, session: _Session) -> None:
+        """Windows' audio can stand still for many seconds (see
+        Recorder._close_stream); "listening" would be a lie until it is back,
+        and everything said meanwhile is lost."""
+        with self._lock:
+            if self._recording is session and not session.opened.is_set():
+                session.late = True
+                self._set_state(State.RECORDING, i18n.t("app.mic_opening"))
 
     def _recognise_live(self) -> LiveRecognition | None:
         try:
@@ -245,7 +266,8 @@ class Dictation:
             session.audio = self.recorder.stop()
         except EmptyRecording as exc:
             if exc.reason != "silent":
-                return i18n.t("app.too_short")
+                # Not "too short" to somebody who held the key for seconds.
+                return i18n.t("app.mic_was_late" if session.late else "app.too_short")
             # Name the microphone: "the microphone hears nothing" left the
             # user guessing which one, twice (19.09 and 05.10.2026), and the
             # answer was only in the log. If this very hold made the recorder

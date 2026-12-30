@@ -144,6 +144,14 @@ class Recorder:
         # traceback. Holding this across the whole operation makes a tap
         # simply wait for the open to finish and then close it properly.
         self._stream_lock = threading.RLock()
+        # Streams on their way out, each closed by a thread of its own - see
+        # _close_stream. PortAudio keeps its open streams in a plain list, so
+        # adding to it and removing from it go through _portaudio_lock.
+        self._closing: list[threading.Thread] = []
+        self._portaudio_lock = threading.Lock()
+        # Which stream is being listened to: one that is still closing goes on
+        # delivering and must not end up in the next recording.
+        self._listening: object | None = None
         self._chunks: list[np.ndarray] = []
         # Rolling pre-roll window, filled only while *not* recording.
         self._ring: collections.deque[np.ndarray] = collections.deque()
@@ -223,10 +231,18 @@ class Recorder:
     # -------------------------------------------------------------- stream life
 
     def _make_stream(self, device: int | None, rate: int) -> sd.InputStream:
-        stream = sd.InputStream(
-            samplerate=rate, channels=1, dtype="float32",
-            blocksize=1024, device=device, callback=self._callback,
-        )
+        me = object()
+
+        def callback(*block) -> None:
+            if self._listening is me:
+                self._callback(*block)
+
+        with self._portaudio_lock:
+            stream = sd.InputStream(
+                samplerate=rate, channels=1, dtype="float32",
+                blocksize=1024, device=device, callback=callback,
+            )
+        self._listening = me
         stream.start()
         return stream
 
@@ -298,8 +314,12 @@ class Recorder:
             # moving its default to a headset switched on later makes nothing
             # fail, and the old microphone would go on being opened. A re-read
             # took 26 ms where it was measured (26.09.2026), far below anything
-            # audible. No stream is open at this point, so it is safe.
-            self._refresh_device_list()
+            # audible. It closes every stream, so not while one is still being
+            # closed; then the list read last time has to do.
+            if self._wait_closed(self.CLOSE_PATIENCE_SEC):
+                self._refresh_device_list()
+            else:
+                log.warning("the last microphone stream is still closing; opening another beside it")
             # Resolved only now, against the list just read: yesterday's index
             # for this name may already belong to another device.
             if device is None:
@@ -356,7 +376,7 @@ class Recorder:
         starting at the same moment cannot re-read the list under our feet.
         """
         with self._stream_lock:
-            if self._stream is None:
+            if self._stream is None and self._wait_closed(self.CLOSE_PATIENCE_SEC):
                 self._refresh_device_list()
             return input_devices()
 
@@ -404,10 +424,22 @@ class Recorder:
                 return None
             return last_exc if last_exc is not None else RuntimeError("no input device")
 
+    # How long to wait for a stream that is being closed; normally it takes
+    # some 20 ms.
+    CLOSE_PATIENCE_SEC = 0.5
+
     def _close_stream(self) -> None:
+        """Let go of the stream; it is closed in the background.
+
+        The sound system of Windows can stand still, for every program at
+        once: on Andrey's machine closing took 3, 3, 11 and 24 seconds in 4 of
+        273 dictations (28.-30.12.2026), and a script of nothing but PortAudio
+        calls was caught in it as well. The finished recording must not wait
+        for that."""
         with self._stream_lock:
             self._cancel_release_timer()
             stream, self._stream = self._stream, None
+            self._listening = None
             self._open_device = None
             # A fresh stream has not delivered anything yet, so it must not
             # inherit the old one's timestamp and be judged dead on sight.
@@ -417,15 +449,36 @@ class Recorder:
                 self._ring_samples = 0
             if stream is None:
                 return
-            # Always close explicitly. Dropping the last reference and letting
-            # the garbage collector do it is what turns a stray stream into a
-            # native crash: PortAudio keeps calling the callback the collector
-            # has already freed.
+            closing = threading.Thread(target=self._shut, args=(stream,),
+                                       name="microphone-closing", daemon=True)
+            self._closing = [t for t in self._closing if t.is_alive()] + [closing]
+            closing.start()
+
+    def _shut(self, stream: sd.InputStream) -> None:
+        # Always close explicitly. Dropping the last reference and letting
+        # the garbage collector do it is what turns a stray stream into a
+        # native crash: PortAudio keeps calling the callback the collector
+        # has already freed.
+        began = time.monotonic()
+        try:
             try:
                 stream.stop()
             finally:
-                stream.close()
-            log.info("microphone closed")
+                with self._portaudio_lock:
+                    stream.close()
+        except Exception:  # noqa: BLE001 - the recording is already safe
+            log.exception("could not close the microphone")
+            return
+        took = time.monotonic() - began
+        log.log(logging.WARNING if took > self.CLOSE_PATIENCE_SEC else logging.INFO,
+                "microphone closed (%.2fs)", took)
+
+    def _wait_closed(self, patience: float) -> bool:
+        """True once every stream let go of is really closed."""
+        deadline = time.monotonic() + patience
+        for closing in self._closing:
+            closing.join(max(0.0, deadline - time.monotonic()))
+        return not any(closing.is_alive() for closing in self._closing)
 
     def release(self) -> None:
         """Close the stream now — device change, model change, or shutdown.
@@ -439,6 +492,7 @@ class Recorder:
                 log.info("releasing the microphone mid-recording; dictation dropped")
                 self._collect()
             self._close_stream()
+            self._wait_closed(self.CLOSE_PATIENCE_SEC)
 
     def _cancel_release_timer(self) -> None:
         if self._release_timer is not None:

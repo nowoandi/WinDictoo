@@ -30,7 +30,7 @@ from .app import State
 log = logging.getLogger(__name__)
 
 # All measures are for 100 % display scaling.
-HEIGHT = 36
+HEIGHT = 40
 MIN_WIDTH = 176
 MAX_TEXT = 300  # a message longer than this goes on in the next line
 SHADOW = 10  # room around the pill for it
@@ -115,7 +115,8 @@ def draw(view: View, scale: float = 1.0) -> Picture:
     key_font = _font(_TEXT_FONTS, 10 * s)
 
     lines = _wrap(view.message, text_font, MAX_TEXT * s)
-    text_x = 32 * s
+    text_x = 40 * s
+    mark_x = 21 * s
     line_height = 16 * s
     label_width = label_font.getlength(view.label)
     key_width = key_font.getlength("Esc") + 10 * s if recording else 0
@@ -132,9 +133,10 @@ def draw(view: View, scale: float = 1.0) -> Picture:
     shapes = Image.new("RGBA", (w * k, h * k))
     d = ImageDraw.Draw(shapes)
     radius = HEIGHT * s / 2 * k
-    d.rounded_rectangle([0, 0, w * k - 1, h * k - 1], radius, fill=_rgba(theme.CARD),
-                        outline=_rgba(color, 0.75),
-                        width=max(1, round(1.25 * s * k)))
+    # The whole pill takes the colour of its state: a dot and a thin edge alone
+    # went unnoticed (Andrey, 30.12.2026: «я не вижу, где распознавание идёт»).
+    d.rounded_rectangle([0, 0, w * k - 1, h * k - 1], radius, fill=_rgba(color, 0.16),
+                        outline=_rgba(color), width=max(1, round(2 * s * k)))
     mid = HEIGHT * s / 2
 
     def circle(x: float, y: float, r: float, **kw) -> None:
@@ -142,16 +144,21 @@ def draw(view: View, scale: float = 1.0) -> Picture:
 
     working = view.loading or view.state in (State.TRANSCRIBING, State.REFINING, State.INSERTING)
     if working:
-        r = 6 * s
-        circle(18 * s, mid, r, outline=_rgba(theme.STROKE), width=round(2 * s * k))
-        d.arc([(18 * s - r) * k, (mid - r) * k, (18 * s + r) * k, (mid + r) * k],
-              view.turn, view.turn + 110, fill=_rgba(color), width=round(2 * s * k))
+        r = 10 * s
+        circle(mark_x, mid, r, outline=_rgba(color, 0.35), width=round(3 * s * k))
+        d.arc([(mark_x - r) * k, (mid - r) * k, (mark_x + r) * k, (mid + r) * k],
+              view.turn, view.turn + 110, fill=_rgba(color), width=round(3 * s * k))
+    elif view.state is State.DONE:
+        circle(mark_x, mid, 10 * s, fill=_rgba(color))
+        d.line([((mark_x + dx * s) * k, (mid + dy * s) * k)
+                for dx, dy in ((-4.5, 0.25), (-1.25, 3.5), (4.5, -3.25))],
+               fill=_rgba(theme.CARD), width=round(2.25 * s * k), joint="curve")
     else:
         # While recording the dot breathes with the voice.
         loud = view.levels[-1] if recording else 0.0
         if loud > 0.02:
-            circle(18 * s, mid, (5 + 4 * min(1.0, loud)) * s, fill=_rgba(color, 0.3))
-        circle(18 * s, mid, 4.5 * s, fill=_rgba(color))
+            circle(mark_x, mid, (8 + 5 * min(1.0, loud)) * s, fill=_rgba(color, 0.4))
+        circle(mark_x, mid, 7.5 * s, fill=_rgba(color))
 
     button = None
     if recording:
@@ -195,8 +202,10 @@ _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 _GWL_EXSTYLE = -20
-_WS_EX = 0x00080000 | 0x08000000 | 0x00000080 | 0x00000008  # layered, never active, no taskbar, topmost
+_WS_EX = 0x00080000 | 0x08000000 | 0x00000080  # layered, never active, no taskbar
 _SW_HIDE, _SW_SHOWNOACTIVATE = 0, 4
+_HWND_TOPMOST = -1
+_SWP_NOSIZE_NOMOVE_NOACTIVATE = 0x0001 | 0x0002 | 0x0010
 _ULW_ALPHA = 2
 
 
@@ -215,6 +224,7 @@ _user32.GetAncestor.restype = wintypes.HWND
 _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
 _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
 _user32.GetDpiForSystem.restype = wintypes.UINT
 _user32.GetDC.argtypes = [wintypes.HWND]
 _user32.GetDC.restype = wintypes.HDC
@@ -296,6 +306,11 @@ class Overlay:
         if not self._visible:
             self._visible = True
             _user32.ShowWindow(self._hwnd, _SW_SHOWNOACTIVATE)
+        # In front of everything, and again with every state: Windows takes
+        # "topmost" only from this call. 1.10.0 set it as a window style
+        # instead, which does nothing, and the pill stayed behind whatever
+        # window was being dictated into.
+        _user32.SetWindowPos(self._hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOSIZE_NOMOVE_NOACTIVATE)
         if not self._ticking:
             self._ticking = True
             self._tick()

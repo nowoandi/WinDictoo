@@ -884,7 +884,7 @@ wheels = [
 
 [[package]]
 name = "windictoo"
-version = "1.10.1"
+version = "1.10.2"
 source = { editable = "." }
 dependencies = [
     { name = "customtkinter" },

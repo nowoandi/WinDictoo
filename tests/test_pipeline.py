@@ -214,6 +214,7 @@ def test_quick_tap_never_strands_an_open_stream():
     time.sleep(0.05)  # land squarely inside the open
     with pytest.raises(audio.EmptyRecording):
         rec.stop()
+    assert rec._wait_closed(2.0)
 
     assert opened, "the test must actually open a stream to be meaningful"
     assert len(closed) == len(opened), (
@@ -1311,6 +1312,7 @@ def test_a_stream_that_stopped_delivering_is_reopened():
     previous = rec._stream
     rec.start()
     assert rec._stream is not previous, "a dead stream must be replaced"
+    assert rec._wait_closed(2.0)
     assert closed, "the dead stream must actually be closed"
     assert not rec._stream_is_dead(), "a fresh stream must not look dead"
 
@@ -1330,6 +1332,7 @@ def test_capturing_nothing_at_all_drops_the_stream():
     with pytest.raises(audio.EmptyRecording) as exc:
         rec.stop()
     assert exc.value.reason == "silent"
+    assert rec._wait_closed(2.0)
     assert rec._stream is None and closed, "a stream that gave nothing must go"
 
 
@@ -1365,6 +1368,60 @@ def test_lazy_mode_keeps_the_stream_but_still_releases_it():
     rec.release()
     assert rec._stream is None and closed, "release() must close the device"
     assert rec._release_timer is None, "the pending close timer must be cancelled"
+
+
+def test_a_microphone_slow_to_close_holds_up_nothing(monkeypatch):
+    """Windows took 3 to 24 s to close the microphone in 4 of 273 dictations
+    (28.-30.12.2026): the text came that much later, and presses in between
+    recorded nothing."""
+    import threading
+    import time
+
+    from windictoo import audio
+
+    rereads, streams, let_go = [], [], threading.Event()
+    monkeypatch.setattr(audio, "_reread_devices", lambda: rereads.append(1))
+    monkeypatch.setattr(audio.sd, "query_devices", lambda *a, **k: [])
+
+    class Stream:
+        def __init__(self, callback, **_):
+            self.deliver = lambda v: callback(np.full((16000, 1), v, dtype=np.float32), 16000, None, None)
+            self.closed = False
+            streams.append(self)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            if self is streams[0]:
+                let_go.wait(10)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(audio.sd, "InputStream", Stream)
+    rec = audio.Recorder(Config(mic_mode="on_demand", tail_ms=0))
+    rec.start()
+    rec._hold_started -= 1.0
+    streams[0].deliver(0.25)
+    began = time.monotonic()
+    assert rec.stop().max() == pytest.approx(0.25), "the recording must not wait for the device"
+    assert time.monotonic() - began < 0.3
+
+    known = len(rereads)
+    rec.start()
+    assert time.monotonic() - began < 1.5
+    assert len(rereads) == known, "re-reading the devices would tear down the stream being closed"
+    rec._hold_started -= 1.0
+    streams[0].deliver(0.9)  # the old stream is still running
+    streams[1].deliver(0.5)
+    assert rec.stop().max() == pytest.approx(0.5), "the old stream leaked into the new recording"
+
+    let_go.set()
+    assert rec._wait_closed(2.0) and all(s.closed for s in streams)
+    rec.start()
+    assert len(rereads) == known + 1
+    rec.release()
 
 
 # -------------------------------------------------------- model download progress
@@ -1783,6 +1840,40 @@ def test_a_tap_shorter_than_the_microphone_needs_leaves_it_closed(monkeypatch):
     assert mic.calls == ["start", "stop"] and not mic.running
 
 
+def test_the_user_is_told_while_the_microphone_is_not_open_yet(monkeypatch):
+    import threading
+
+    from windictoo import app as app_mod
+    from windictoo.app import State
+
+    monkeypatch.setattr(app_mod, "MIC_LATE_SEC", 0.05)
+    d, _ = _dictation(monkeypatch, _Mic(open_sec=0.4))
+    down = threading.Thread(target=d.on_hotkey_down)
+    down.start()
+    _wait_until(lambda: d.message == i18n.t("app.mic_opening"))
+    assert d.state is State.RECORDING
+    down.join()
+    assert d.state is State.RECORDING and d.message == "", "it is listening now"
+    d.cancel()
+
+    # Let go before it opened: nothing was recorded, and not for being short.
+    from windictoo.audio import EmptyRecording
+
+    mic = _Mic(open_sec=0.4)
+
+    def nothing():
+        raise EmptyRecording("short")
+
+    mic.stop = nothing
+    d, _ = _dictation(monkeypatch, mic)
+    down = threading.Thread(target=d.on_hotkey_down)
+    down.start()
+    _wait_until(lambda: d.message == i18n.t("app.mic_opening"))
+    d.on_hotkey_up()
+    down.join()
+    assert d.state is State.ERROR and d.message == i18n.t("app.mic_was_late")
+
+
 def test_escape_drops_only_the_dictation_being_spoken(monkeypatch):
     from windictoo.app import State
 
@@ -1924,7 +2015,7 @@ def test_the_pill_fits_every_state_language_and_theme():
             for state in State:
                 plain = overlay.draw(overlay.View(state, i18n.state_label(state)), 1.25)
                 w, h = plain.image.size
-                assert w < 340 * 1.25 and h == round(36 * 1.25) + 2 * round(10 * 1.25)
+                assert w < 340 * 1.25 and h == round(overlay.HEIGHT * 1.25) + 2 * round(10 * 1.25)
                 assert (plain.button is not None) == (state is State.RECORDING)
                 told = overlay.draw(overlay.View(state, i18n.state_label(state), i18n.t(message)), 1.25)
                 assert told.image.size[1] > h and told.image.size[0] < 400 * 1.25

@@ -76,10 +76,23 @@ def main() -> int:
     gui.open_settings()
     gui.root.update()  # force widget realization
     assert gui.settings_win is not None and gui.settings_win.winfo_exists()
-    gui._render_overlay(State.RECORDING)
-    gui.root.update()
-    gui._render_overlay(State.IDLE)
     print("[OK] GUI main window, settings tabs and overlay build")
+
+    # 1b''. The status pill is no use behind the window being dictated into,
+    # which is where it was in 1.10.0. Asked of Windows itself: the style only
+    # reads "topmost" once the window really is among those kept in front.
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    for state in (State.RECORDING, State.TRANSCRIBING, State.DONE):
+        gui._render_overlay(state)
+        gui.root.lift()
+        gui.root.update()
+        assert user32.IsWindowVisible(gui.overlay._hwnd), f"no pill while {state}"
+        assert user32.GetWindowLongW(gui.overlay._hwnd, -20) & 0x8, f"pill not in front while {state}"
+    gui._render_overlay(State.IDLE)
+    assert not user32.IsWindowVisible(gui.overlay._hwnd)
+    print("[OK] the status pill is in front of all windows")
 
     # 1b'. On a small laptop the settings are taller than the screen: the
     # window has to stay on it and every tab has to scroll to its last card.

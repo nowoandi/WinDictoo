@@ -132,6 +132,10 @@ class WinDictooGUI:
         # the model can be loaded from Settings, from startup and from a
         # dictation, and all three want to draw the same bar.
         self._model_pump_running = False
+        # The level meter's next tick. "Recording" can be shown twice in one
+        # dictation, first with the note that the microphone is late, and must
+        # not set a second meter going.
+        self._level_pump: str | None = None
         # Pending debounced model load; see _set_model.
         self._model_load_after: str | None = None
         # Debounced save for the microphone hold-open slider (see _set_mic_idle).
@@ -450,6 +454,8 @@ class WinDictooGUI:
                                     fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                                     text_color=theme.ON_ACCENT)
         if state is State.RECORDING:
+            if self._level_pump is not None:
+                self.root.after_cancel(self._level_pump)
             self._pump_level()
         # After sub_lbl above, not before: the pump writes the download figure
         # into that same label and must not be overwritten by this render.
@@ -468,8 +474,9 @@ class WinDictooGUI:
             self.eq.set_level(lvl)
             if self.overlay is not None:
                 self.overlay.set_level(lvl)
-            self.root.after(50, self._pump_level)
+            self._level_pump = self.root.after(50, self._pump_level)
         else:
+            self._level_pump = None
             self.eq.set_active(False)
 
     # ------------------------------------------------------ result placeholder
