@@ -110,6 +110,30 @@ def test_hotkey_suppresses_main_key_and_fires_once():
     assert len(suppressed) == 4  # 3 downs + 1 up
 
 
+@pytest.mark.parametrize("events", [
+    "ctrl+ space+ space+ ctrl- space+ space+ space-",  # Ctrl let go a moment before Space
+    "ctrl+ space+ ctrl- space+ ctrl+ space+ space- ctrl-",  # Ctrl slips in the middle
+    "ctrl+ space+ space- ctrl-",
+])
+def test_one_hold_is_one_dictation_whatever_ctrl_does(events):
+    """The hold ended with whichever key came up first, and the auto-repeat of
+    a Space still down began another dictation at once. Before 1.10.0 nobody
+    saw that, a dictation had to be finished before the next could start; after
+    it, 28 of 420 recordings (28.-31.12.2026) were such second halves."""
+    fired = []
+    hk = hotkey.HotkeyListener(["ctrl", "space"], on_press=lambda: fired.append("down"),
+                               on_release=lambda: fired.append("up"),
+                               on_cancel=lambda: fired.append("cancel"))
+    vks = {"ctrl": 0xA2, "space": 0x20}
+    suppressed = _feed_hotkey(hk, [(0x0100 if e[-1] == "+" else 0x0101, vks[e[:-1]])
+                                   for e in events.split()])
+    assert fired == ["down", "up"]
+    assert len(suppressed) == events.count("space"), "no Space may reach the application"
+    # And the next press works as the first one did.
+    _feed_hotkey(hk, [(0x0100, 0xA2), (0x0100, 0x20), (0x0101, 0x20), (0x0101, 0xA2)])
+    assert fired == ["down", "up"] * 2
+
+
 def test_hotkey_does_not_suppress_plain_space():
     """Without the modifiers, Space is a normal key: never suppressed/fired."""
     fired = []

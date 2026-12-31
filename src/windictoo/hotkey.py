@@ -177,23 +177,19 @@ class HotkeyListener:
                 if down:
                     self._down_vks.add(vk)
                 elif up:
+                    # Not the end of a hold: that lasts as long as the main
+                    # key. Fingers seldom leave both at once, and Ctrl may
+                    # slip in the middle of a sentence.
                     self._down_vks.discard(vk)
-                    # A modifier released ends an active hold, but keep
-                    # swallowing the main key until it is physically released
-                    # so no stray characters leak.
-                    if self._active and not self._mods_vk_down():
-                        self._active = False
-                        self._fire(self._on_release)
             elif vk == 0x1B and down and self._active:  # Esc cancels
                 self._fire(self._on_cancel)
             elif vk == self._main_vk:
                 if down:
-                    if self._main_suppressed or self._mods_vk_down():
-                        if not self._active:
-                            self._active = True
-                            self._fire(self._on_press)
-                        self._main_suppressed = True
-                        suppress = self._suppress
+                    if not self._main_suppressed and self._mods_vk_down():
+                        self._main_suppressed = self._active = True
+                        self._fire(self._on_press)
+                    # Auto-repeat included, until the key is really up.
+                    suppress = self._suppress and self._main_suppressed
                 elif up:
                     if self._main_suppressed:
                         suppress = self._suppress
