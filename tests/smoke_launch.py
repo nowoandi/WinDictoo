@@ -64,7 +64,7 @@ def main() -> int:
     dictation = Dictation(cfg)
     tray = Tray(dictation, on_show=lambda: None, on_settings=lambda: None, on_quit=lambda: None)
     assert tray.icon is not None
-    tray._on_state(State.RECORDING)  # exercises icon re-render + title
+    tray._draw(State.RECORDING)  # exercises icon re-render + title
     print("[OK] tray icon + menu build, state update works")
 
     # 1b. GUI builds (main window + settings tabs + overlay) without mainloop.

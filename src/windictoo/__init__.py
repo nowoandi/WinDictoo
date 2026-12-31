@@ -8,4 +8,4 @@ import os
 # Here because it has to be set before the first `import numpy` anywhere.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-__version__ = "1.10.2"
+__version__ = "1.10.3"

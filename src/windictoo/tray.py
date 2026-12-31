@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 
 import pystray
@@ -79,16 +80,33 @@ class Tray:
                 pystray.MenuItem(lambda _: i18n.t("tray.quit"), lambda: on_quit()),
             ),
         )
+        # The icon is drawn by a thread of its own, see _on_state.
+        self._changed = threading.Event()
+        threading.Thread(target=self._keep_up, name="tray-icon", daemon=True).start()
         # Chain into any GUI state handler set later without clobbering it.
         self._prev = dictation.on_state_change
         dictation.on_state_change = self._on_state
 
     def _on_state(self, state: State) -> None:
+        """Pass the state on, and never wait for the icon here: pystray writes
+        an .ico file for every change, and on 31.12.2026 Windows let that stand
+        for 10 to 60 s. All that time the pill said "recognising", although the
+        text had long been typed."""
         if self._prev is not None:
             try:
                 self._prev(state)
             except Exception:  # noqa: BLE001
                 log.exception("chained state handler failed")
+        self._changed.set()
+
+    def _keep_up(self) -> None:
+        while True:
+            self._changed.wait()
+            self._changed.clear()
+            # What is true now, not every step missed while the icon was stuck.
+            self._draw(self.dictation.state)
+
+    def _draw(self, state: State) -> None:
         try:
             self.icon.icon = _icon(state)
             label = i18n.tray_label(state)

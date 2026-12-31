@@ -971,6 +971,45 @@ def test_i18n_t_formats_and_falls_back():
     i18n.set_language("ru")  # restore default for any test relying on it
 
 
+def test_a_stuck_tray_icon_does_not_hold_up_the_pill(monkeypatch):
+    """31.12.2026: every state change makes pystray write an .ico file, Windows
+    let that wait for 10 s and more, and the pill went on saying "recognising"
+    although the text had long been typed."""
+    import threading
+    import time
+
+    from windictoo.app import Dictation, State
+    from windictoo.tray import Tray
+
+    dictation = Dictation(Config())
+    shown = []
+    dictation.on_state_change = shown.append
+    tray = Tray(dictation, on_show=lambda: None, on_settings=lambda: None, on_quit=lambda: None)
+    stuck, drawn = threading.Event(), []
+
+    def draw(state):
+        drawn.append(state)
+        assert stuck.wait(10)
+
+    monkeypatch.setattr(tray, "_draw", draw)
+    try:
+        states = [State.RECORDING, State.TRANSCRIBING, State.INSERTING, State.DONE]
+        for state in states:
+            dictation._set_state(state)
+        deadline = time.monotonic() + 2
+        while len(shown) < len(states) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert shown == states
+    finally:
+        stuck.set()
+    # Once it is moving again the icon goes straight to what is true now.
+    deadline = time.monotonic() + 2
+    while drawn[-1] is not State.DONE and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert drawn[-1] is State.DONE
+    assert len(drawn) <= 3
+
+
 def test_i18n_state_and_tray_labels_cover_every_state():
     from windictoo import i18n
     from windictoo.app import State
